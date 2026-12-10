@@ -756,3 +756,25 @@ Per-tile outputs are the right comparison unit, and they match exactly.
     `shutil.which` (minimal images have no `which`). The `mapproject` and
     `stereo_dist` drivers need GNU `parallel` even for single-machine runs;
     a `--processes 1`/no-parallel path would help container use.
+
+### mapproject_single in the Lambda image
+
+`mapproject_single --threads 6 --t_projwin ...` on the right strip in the
+Lambda image: 10.3 s. Its output is not byte-identical to the master
+run's `right_map.tif` because the `mapproject` driver produces that file
+through a VRT and `gdal_translate`; `geodiff` between the two: max 6.1e-5
+DN, mean 2.4e-11, 100% valid, i.e. identical to float precision.
+
+### LD_LIBRARY_PATH in Lambda overrides RUNPATH
+
+The first run in the image printed `/lib64/libjson-c.so.5: no version
+information available (required by /opt/lib/libgdal.so.38)` although the
+tree contains `libjson-c.so.5` and `libpcre2-8.so.0`. The Lambda runtime
+exports `LD_LIBRARY_PATH` with `/lib64` and `/usr/lib64` *before*
+`/opt/lib`, and the conda libraries carry `DT_RUNPATH`, which
+`LD_LIBRARY_PATH` overrides. Any library present both in the image and in
+the layer (json-c, pcre2, libstdc++, libgcc_s, libz, libxml2, sqlite3,
+curl, crypto, ...) would be taken from the image, including a libstdc++
+older than the one the layer was built with. `make_layers.sh` now sets
+`DT_RPATH` (`patchelf --force-rpath`), which the loader consults before
+`LD_LIBRARY_PATH`, on every binary and library in the tree.

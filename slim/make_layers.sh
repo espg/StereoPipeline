@@ -1,0 +1,103 @@
+#!/bin/bash
+# Assemble the minimal ASP tree one stereo tile needs and package it as
+# Lambda layer zips.
+#
+# usage: make_layers.sh INSTALL_PREFIX VW_LIB_DIR DEPS_DIR OUT_DIR [MAX_LAYERS]
+#
+#   INSTALL_PREFIX  ASP install (bin/, lib/libAsp*.so, plugins/, libexec/*.py)
+#   VW_LIB_DIR      directory with libVw*.so
+#   DEPS_DIR        conda dependency prefix (lib/, share/gdal, share/proj)
+#   OUT_DIR         where to write the tree (OUT_DIR/asp) and the zips
+#
+# Steps: copy the per-tile binaries and Python driver; compute their
+# transitive DT_NEEDED closure with closure.py and copy each distinct real
+# file once (no symlink chains); add share/gdal, share/proj, the CSM plugin
+# directory and ASP's own plugins; strip; set RPATH to $ORIGIN/../lib;
+# split lib/ into zips, each under 250 MB unzipped, largest files first.
+set -eu
+PREFIX=$1; VWLIB=$2; DEPS=$3; OUT=$4; MAX_LAYERS=${5:-5}
+HERE=$(cd "$(dirname "$0")" && pwd)
+TREE=$OUT/asp
+rm -rf "$TREE" "$OUT"/layer*.zip; mkdir -p "$TREE/bin" "$TREE/lib" "$TREE/libexec" "$TREE/share" "$TREE/plugins"
+
+BINS="stereo_parse stereo_pprc stereo_corr stereo_rfne stereo_fltr stereo_tri point2dem mapproject_single"
+for b in $BINS; do cp "$PREFIX/bin/$b" "$TREE/bin/"; done
+cp "$PREFIX/bin/stereo_tile" "$PREFIX/bin/stereo_dist" "$PREFIX/bin/mapproject" "$TREE/bin/"
+cp "$PREFIX"/libexec/asp_*.py "$TREE/libexec/"
+
+# Library closure, one copy per distinct real file, named by its SONAME.
+LIBDIRS="--libdir $PREFIX/lib --libdir $VWLIB --libdir $DEPS/lib --libdir $DEPS/lib/csmplugins"
+cd "$PREFIX"
+python3 -I "$HERE/closure.py" $LIBDIRS --list $(for b in $BINS; do echo bin/$b; done) \
+  | awk '/ MB  /{print $3}' > "$OUT/closure_names.txt"
+declare -A seen
+while read -r n; do
+  for d in "$PREFIX/lib" "$VWLIB" "$DEPS/lib" "$DEPS/lib/csmplugins"; do
+    if [ -e "$d/$n" ]; then
+      real=$(readlink -f "$d/$n")
+      if [ -z "${seen[$real]:-}" ]; then
+        seen[$real]=1
+        # Install under the SONAME so DT_NEEDED entries resolve directly.
+        soname=$(readelf -d "$real" | awk -F'[][]' '/SONAME/{print $2}')
+        cp "$real" "$TREE/lib/${soname:-$n}"
+      fi
+      # A NEEDED name that differs from the SONAME (e.g. libblas.so.3 ->
+      # libopenblas.so.0) gets a symlink so the loader finds it.
+      soname=$(readelf -d "$real" | awk -F'[][]' '/SONAME/{print $2}')
+      [ -n "$soname" ] && [ "$soname" != "$n" ] && [ ! -e "$TREE/lib/$n" ] && ln -s "$soname" "$TREE/lib/$n"
+      break
+    fi
+  done
+done < "$OUT/closure_names.txt"
+# System X11 client libs are not in the Lambda image; take them from the host image.
+for l in libX11.so.6 libXau.so.6 libcrypt.so.1 libgomp.so.1; do
+  [ -e "$TREE/lib/$l" ] && continue
+  src=$(ls /lib/aarch64-linux-gnu/$l /usr/lib/aarch64-linux-gnu/$l "$DEPS/lib/$l" 2>/dev/null | head -1)
+  [ -n "$src" ] && cp -L "$src" "$TREE/lib/$l"
+done
+
+cp -rL "$DEPS/share/gdal" "$TREE/share/gdal"
+cp -rL "$DEPS/share/proj" "$TREE/share/proj"
+[ -d "$DEPS/lib/csmplugins" ] && cp -rL "$DEPS/lib/csmplugins" "$TREE/plugins/usgscsm"
+cp -rL "$PREFIX/plugins/." "$TREE/plugins/" 2>/dev/null || true
+# IsisPreferences is only looked up by builds with ISIS.
+[ -e "$DEPS/IsisPreferences" ] && [ -e "$TREE/lib/libisis.so" ] && cp "$DEPS/IsisPreferences" "$TREE/"
+
+echo "raw tree: $(du -sm "$TREE" | cut -f1) MB"
+strip --strip-unneeded "$TREE"/lib/*.so* "$TREE"/bin/stereo_* "$TREE"/bin/point2dem "$TREE"/bin/mapproject_single 2>/dev/null || true
+for f in "$TREE"/bin/stereo_parse "$TREE"/bin/stereo_pprc "$TREE"/bin/stereo_corr "$TREE"/bin/stereo_rfne \
+         "$TREE"/bin/stereo_fltr "$TREE"/bin/stereo_tri "$TREE"/bin/point2dem "$TREE"/bin/mapproject_single; do
+  patchelf --set-rpath '$ORIGIN/../lib' "$f"
+done
+for f in "$TREE"/lib/*.so*; do patchelf --set-rpath '$ORIGIN' "$f" 2>/dev/null || true; done
+echo "stripped tree: $(du -sm "$TREE" | cut -f1) MB"
+du -sm "$TREE"/* | sort -rn | awk '{printf "  %5d MB  %s\n", $1, $2}'
+
+# Split: layer1 = everything but lib/; the rest = lib/ files, first-fit by size.
+cd "$OUT"
+LIMIT=$((250*1024*1024))
+python3 - "$TREE" "$OUT" "$MAX_LAYERS" "$LIMIT" <<'PY'
+import os, sys, subprocess
+tree, out, maxl, limit = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+def size(p):
+    return sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(p) for f in fs) if os.path.isdir(p) else os.path.getsize(p)
+base = [d for d in os.listdir(tree) if d != 'lib']
+layers = [[os.path.join(tree, d) for d in base]]
+libs = sorted((os.path.join(tree, 'lib', f) for f in os.listdir(os.path.join(tree, 'lib'))), key=size, reverse=True)
+bins = [[]]; fill = [0]
+for l in libs:
+    s = size(l)
+    for i, b in enumerate(bins):
+        if fill[i] + s <= limit: b.append(l); fill[i] += s; break
+    else:
+        bins.append([l]); fill.append(s)
+layers += bins
+total = size(tree)
+print(f'total unzipped: {total/1e6:.1f} MB, layers: {len(layers)} (limit {maxl})')
+for i, files in enumerate(layers, 1):
+    zp = os.path.join(out, f'layer{i}.zip')
+    rel = [os.path.relpath(f, tree) for f in files]
+    subprocess.run(['zip', '-q', '-r', '-9', '-y', zp] + rel, cwd=tree, check=True)
+    print(f'  layer{i}.zip: {sum(size(f) for f in files)/1e6:7.1f} MB unzipped, {os.path.getsize(zp)/1e6:7.1f} MB zipped, {len(files)} entries')
+print('FITS' if total <= 250e6 and len(layers) <= maxl else 'DOES NOT FIT')
+PY

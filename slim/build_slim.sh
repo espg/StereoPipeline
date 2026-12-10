@@ -1,0 +1,68 @@
+#!/bin/bash
+# Rebuild the slim ASP tree and the Lambda layer zips from scratch, inside
+# the linux/arm64 work container (see Containerfile). Everything heavy goes
+# in $VOL (a native filesystem: a podman volume, not a macOS bind mount, see
+# NOTES.md). Downloads about 1.9 GB of dependency tarballs into $WORK.
+#
+# usage: build_slim.sh [VOL=/vol] [WORK=/work] [SRC=/src]
+#   VOL   deps, sources, build trees, installs, layer output
+#   WORK  tarball cache (kept between runs)
+#   SRC   this StereoPipeline checkout (branch slim-build)
+set -euo pipefail
+VOL=${VOL:-/vol}; WORK=${WORK:-/work}; SRC=${SRC:-/src}
+JOBS=${JOBS:-6}
+DEPS_URL=https://github.com/NeoGeographyToolkit/BinaryBuilder/releases/download/asp_deps_linux_arm_v1
+VW_REPO=https://github.com/visionworkbench/visionworkbench.git
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+step() { echo; echo "##### $*"; }
+
+step "dependencies"
+mkdir -p "$WORK/deps" "$VOL/deps"
+for t in asp_deps_p1.tar.gz python_isis10.tar.gz; do
+  [ -s "$WORK/deps/$t" ] || curl -sSL -o "$WORK/deps/$t" "$DEPS_URL/$t"
+done
+if [ ! -x "$VOL/deps/asp_deps/bin/cmake" ]; then
+  mkdir -p "$VOL/deps/asp_deps" "$VOL/deps/python_isis10"
+  tar xzf "$WORK/deps/asp_deps_p1.tar.gz" -C "$VOL/deps/asp_deps" 2>/dev/null || true
+  tar xzf "$WORK/deps/python_isis10.tar.gz" -C "$VOL/deps/python_isis10" 2>/dev/null || true
+  # conda-unpack has a bare "python" shebang; the asp_deps env has none.
+  PATH="$VOL/deps/python_isis10/bin:$PATH" python "$VOL/deps/asp_deps/bin/conda-unpack"
+  PATH="$VOL/deps/python_isis10/bin:$PATH" python "$VOL/deps/python_isis10/bin/conda-unpack"
+fi
+export CONDA_PREFIX="$VOL/deps/asp_deps"; export PATH="$CONDA_PREFIX/bin:$PATH"
+# Sets CC/CXX to the conda compilers and LDFLAGS (which carries --as-needed).
+for f in "$CONDA_PREFIX"/etc/conda/activate.d/*.sh; do . "$f" > /dev/null 2>&1 || true; done
+echo "CC=$CC"
+
+step "VisionWorkbench"
+mkdir -p "$VOL/src" "$VOL/build/vw"
+[ -d "$VOL/src/visionworkbench" ] || git clone -q "$VW_REPO" "$VOL/src/visionworkbench"
+cd "$VOL/build/vw"
+cmake "$VOL/src/visionworkbench" -DASP_DEPS_DIR="$CONDA_PREFIX" -DCMAKE_INSTALL_PREFIX="$VOL/install-vw" > cmake.log
+make -j"$JOBS" > make.log 2>&1 && make install > install.log
+
+step "StereoPipeline: stereo-only, no ISIS, no PCL"
+mkdir -p "$VOL/build/asp-slim"; cd "$VOL/build/asp-slim"
+# VW gets its own prefix: an ASP install in the same prefix would shadow the
+# generated asp_config.h through VISIONWORKBENCH_INSTALL_DIR/include.
+cmake "$SRC" -DASP_DEPS_DIR="$CONDA_PREFIX" -DCMAKE_INSTALL_PREFIX="$VOL/install-slim" \
+      -DVISIONWORKBENCH_INSTALL_DIR="$VOL/install-vw" -DASP_STEREO_ONLY=ON -DUSE_ISIS=OFF > cmake.log
+make -j"$JOBS" > make.log 2>&1 && make install > install.log
+# Binaries look for share/gdal and share/proj next to bin/ (Core/EnvUtils.cc).
+mkdir -p "$VOL/install-slim/share"
+for d in gdal proj; do [ -e "$VOL/install-slim/share/$d" ] || ln -s "$CONDA_PREFIX/share/$d" "$VOL/install-slim/share/$d"; done
+ISISROOT= "$VOL/install-slim/bin/stereo_corr" --version | head -1
+
+step "ICU data stand-in"
+mkdir -p "$VOL/icustub"
+ICU_MAJOR=$(ls "$CONDA_PREFIX"/lib/libicudata.so.?? | sed -E 's/.*\.so\.//' | head -1)
+"$CC" -O2 -shared -fPIC -DICU_MAJOR="$ICU_MAJOR" -Wl,-soname,libicudata.so."$ICU_MAJOR" \
+      -o "$VOL/icustub/libicudata.so.$ICU_MAJOR" "$HERE/icudata_stub.c"
+
+step "layers"
+mkdir -p "$VOL/layers"
+ICU_STUB="$VOL/icustub/libicudata.so.$ICU_MAJOR" "$HERE/make_layers.sh" \
+  "$VOL/install-slim" "$VOL/install-vw/lib" "$CONDA_PREFIX" "$VOL/layers" 5
+mkdir -p "$WORK/layers" && cp "$VOL"/layers/layer*.zip "$WORK/layers/"
+echo "layer zips in $WORK/layers"

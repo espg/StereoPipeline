@@ -274,3 +274,49 @@ Who holds what in (direct `DT_NEEDED` edges):
 So after `--as-needed`, ISIS is the single largest lever: `USE_ISIS=OFF`
 removes libisis (43 MB), ALE+Python (34 MB), embree, and its hold on
 `libpcl_io`/VTK and `libQt6Gui`. VTK then hangs only on `libAspRig`.
+
+## Phase 2: prune the stock binaries (no recompile)
+
+`slim/prune.sh` on a copy of the stock tree in the volume (`/vol/pruned`):
+the 8 per-tile binaries plus the 23 real `libAsp*.so`/`libVw*.so` files
+(31 ELF files). `ldd -u -r` found 1,760 unused direct dependencies, all
+removed with `patchelf --remove-needed` in round 1; round 2 removed none.
+`ldd -r` afterwards reports no undefined symbols. Pruned + stripped
+`stereo_corr --version` runs (needs `ASP_DEPS_DIR` pointing at the tree
+for `IsisPreferences`).
+
+| measure | before | after |
+|---|---|---|
+| closure (per-tile binaries) | 346 libs, 962.1 MB | 268 libs, 721.5 MB |
+| `libAspCore` direct NEEDED | ~340 | 24 |
+| `libAspCamera` direct NEEDED | ~340 | 34 |
+| closure files, stripped (`--strip-unneeded`), distinct by content | | 520.5 MB (276 files) |
+| same, `zip -9` | | 166.6 MB |
+
+Pruning converges to the same closure as the as-needed source build
+(Phase 3), as expected: both remove exactly the libraries no symbol is
+taken from. What remains and why (direct edges):
+
+- VTK 249.8 MB (34 libs) <- `libpcl_io` <- `libAspRig`, `libisis`
+- ISIS 43.2 MB + Python 33.5 MB (via `libale`) <- `libAspIsisIO`,
+  `libAspCamera`
+- Qt 42.3 MB: `Qt6Core` <- AspCamera/AspSessions/AspIsisIO/libisis;
+  `Qt6Gui`+Widgets+OpenGL+DBus <- `libisis`, `libqwt`
+- ICU 41.4 MB <- Qt6Core, xerces-c, boost_regex, sqlite3, libxml2
+- ceres+SuiteSparse+BLAS 97.5 MB, GDAL stack 74 MB, PDAL 13.7 MB: needed
+- codecs 53.3 MB: image codecs behind GDAL/OpenCV (aom, dav1d, openjpeg,
+  webp, ...), no longer ffmpeg
+- gone entirely: OpenVINO (24 MB), ffmpeg (72 MB), 18 of 25 OpenCV libs,
+  14 of 17 PCL libs
+
+Largest stripped files: `libvtkCommonCore` 76 MB, `libicudata` 33 MB,
+`libgdal` 32 MB, `libvtkFiltersCore` 29 MB, `libblas` 24 MB, `libisis`
+21 MB, `libvtkRenderingCore` 14 MB, `libpdalcpp` 12 MB.
+
+Stripped and zipped, the pruned stock closure is 167 MB: under the 250 MB
+*zipped* upload limit per layer set, but the limit that matters is 250 MB
+*unzipped*, and 520 MB is twice that. Removing VTK alone (250 MB raw,
+roughly 190 MB stripped) is necessary but not quite sufficient on its own;
+ISIS + Python + Qt (about 120 MB raw) is the second cut.
+
+DEM comparison with the pruned tree: pending (run after the timing below).

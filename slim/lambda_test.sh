@@ -24,9 +24,12 @@ echo -n "unresolved libraries: "; for b in /opt/bin/*; do file "$b" 2>/dev/null 
 stereo_corr --version | head -1 || { echo "stereo_corr does not start"; exit 1; }
 cd "$RUN"
 TIMEFORMAT='%R s wall'
-echo -n "mapproject right image: "; { time python3 /opt/bin/mapproject --threads 6 --t_srs EPSG:32616 --tr 0.5 \
+# The mapproject Python driver runs its tiles through GNU parallel (Perl),
+# which the Lambda image lacks; a function calls mapproject_single directly
+# with the window it needs, as stereo_dist does.
+echo -n "mapproject_single right image (6 threads): "; { time mapproject_single --threads 6 --t_srs EPSG:32616 --tr 0.5 \
   --t_projwin 740250 3719252 742298 3721300 /work/run1/cop30-adj.tif /work/data/right_P003.TIF /work/data/right_P003.XML \
-  lambda_right_map.tif > lambda_mapproject.log 2>&1 ; } 2>&1 || { echo "mapproject FAILED"; tail -5 lambda_mapproject.log; }
+  lambda_right_map.tif > lambda_mapproject.log 2>&1 ; } 2>&1 || { echo "mapproject_single FAILED"; tail -5 lambda_mapproject.log; }
 python3 -c "import filecmp,sys; print('mapprojected image identical to reference:', filecmp.cmp('lambda_right_map.tif', '$REF/right_map.tif', shallow=False))"
 TDIR=$(sed -n "$((TILE+1))p" dist/run-distTileList.txt | awk '{print "run-"$1"_"$2"_"$3"_"$4}')
 echo -n "stereo_tile $TILE ($TDIR), 6 threads: "; { time python3 /opt/bin/stereo_tile --tile-index $TILE --entry-point 0 --stop-point 9 --threads 6 \

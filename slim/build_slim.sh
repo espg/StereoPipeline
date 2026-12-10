@@ -81,9 +81,22 @@ ICU_MAJOR=$(ls "$CONDA_PREFIX"/lib/libicudata.so.?? | sed -E 's/.*\.so\.//' | he
 "$CC" -O2 -shared -fPIC -DICU_MAJOR="$ICU_MAJOR" -Wl,-soname,libicudata.so."$ICU_MAJOR" \
       -o "$VOL/icustub/libicudata.so.$ICU_MAJOR" "$HERE/icudata_stub.c"
 
+step "netlib BLAS/LAPACK"
+# Reference BLAS/LAPACK (6.4 MiB) instead of OpenBLAS (23 MiB); every ASP tool
+# runs BLAS single-threaded anyway (VW init_blas), see NOTES.md.
+mkdir -p "$VOL/netlib"
+for p in libblas-3.9.0-16_h0656d3e_netlib.conda libcblas-3.9.0-16_h9d0cc24_netlib.conda liblapack-3.9.0-16_hf8808b6_netlib.conda; do
+  [ -s "$WORK/deps/$p" ] || curl -sSL -o "$WORK/deps/$p" "https://conda.anaconda.org/conda-forge/linux-aarch64/$p"
+  (cd "$VOL/netlib" && unzip -qo "$WORK/deps/$p" -d pkg && tar --use-compress-program=unzstd -xf pkg/pkg-*.tar.zst && rm -rf pkg)
+done
+
 step "layers"
 mkdir -p "$VOL/layers"
-ICU_STUB="$VOL/icustub/libicudata.so.$ICU_MAJOR" "$HERE/make_layers.sh" \
-  "$VOL/install-slim" "$VOL/install-vw/lib" "$CONDA_PREFIX" "$VOL/layers" 5
+# Defaults: real ICU data, netlib BLAS/LAPACK. USE_ICU_STUB=1 swaps in the
+# 70 KB ICU stand-in; USE_OPENBLAS=1 keeps OpenBLAS (then the tree is over
+# the limit with real ICU data).
+[ "${USE_ICU_STUB:-0}" = 1 ] && export ICU_STUB="$VOL/icustub/libicudata.so.$ICU_MAJOR"
+[ "${USE_OPENBLAS:-0}" = 1 ] || export NETLIB_DIR="$VOL/netlib"
+CC="$CC $SR" "$HERE/make_layers.sh" "$VOL/install-slim" "$VOL/install-vw/lib" "$CONDA_PREFIX" "$VOL/layers" 5
 mkdir -p "$WORK/layers" && cp "$VOL"/layers/layer*.zip "$WORK/layers/"
 echo "layer zips in $WORK/layers"

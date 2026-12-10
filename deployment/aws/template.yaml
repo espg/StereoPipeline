@@ -1,0 +1,278 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  ASP stereo tiles on AWS Lambda: execution role, the two ASP layers built by
+  slim/build_slim.sh, one function that dispatches on the event's "mode"
+  (dem, plan, mapproject, tile, mosaic), and optionally the output bucket.
+  Layer and function zips are read from a same-region S3 bucket
+  (ArtifactBucket); deployment/aws/stand_up.sh stages them there. The design
+  reads imagery and DEM tiles straight from S3 through GDAL's /vsis3/ and
+  keeps all intermediate files in the function's ephemeral storage, so there
+  is no VPC and no EFS (see slim/NOTES.md, "Probe: tile inputs over GDAL
+  virtual paths").
+
+Parameters:
+  FunctionName:
+    Type: String
+    Default: asp-stereo
+    Description: Name of the Lambda function to create.
+
+  Architecture:
+    Type: String
+    Default: arm64
+    AllowedValues: [arm64]
+    Description: The slim ASP build is aarch64 only.
+
+  ArtifactBucket:
+    Type: String
+    Description: >-
+      S3 bucket in THIS region holding the layer and function zips.
+      CloudFormation requires Lambda code to live in a same-region bucket.
+
+  Layer1S3Key:
+    Type: String
+    Default: layer1.zip
+    Description: >-
+      Key of the first ASP layer zip (bin/, libexec/, plugins/, share/) in
+      ArtifactBucket.
+
+  Layer2S3Key:
+    Type: String
+    Default: layer2.zip
+    Description: Key of the second ASP layer zip (lib/) in ArtifactBucket.
+
+  FunctionS3Key:
+    Type: String
+    Default: lambda_function_arm64_py313.zip
+    Description: Key of the function code zip (lambda_handler.py) in ArtifactBucket.
+
+  OutputBucketName:
+    Type: String
+    Description: >-
+      Bucket where job outputs are written (mapprojected strips, tile DEMs,
+      mosaics, logs). The execution role gets read/write on it. Set
+      CreateOutputBucket=true to have the stack create it.
+
+  CreateOutputBucket:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Whether to create OutputBucketName as part of this stack.
+
+  ImageryBucket:
+    Type: String
+    Default: spacenet-dataset
+    Description: >-
+      Bucket holding the input imagery and camera files; the role gets read
+      access. Public buckets still need this, because GDAL signs its requests
+      with the function's credentials.
+
+  DemBucket:
+    Type: String
+    Default: copernicus-dem-30m
+    Description: >-
+      Bucket holding the source DEM tiles (Copernicus GLO-30, eu-central-1);
+      the role gets read access. Cross-region reads are made once per job by
+      the dem step, which writes an ellipsoid-height DEM for the area into the
+      output bucket.
+
+  ExecutionRoleName:
+    Type: String
+    Default: asp-lambda-execution
+    Description: >-
+      Name of the Lambda execution role. Explicit so that a second stack from
+      this template in the same account must choose a different name rather
+      than failing on a collision. Needs CAPABILITY_NAMED_IAM.
+
+  MemorySize:
+    Type: Number
+    Default: 10240
+    Description: >-
+      Function memory in MB. CPU scales with memory (about one vCPU per
+      1769 MB); a 1024 px tile peaks near 1.5 GiB and the correlator threads
+      well, so the full 10240 MB (6 vCPU) runs a tile in about 70 s. Billed
+      GB-seconds are nearly independent of this setting for CPU-bound work;
+      smaller values mostly trade wall time. The memory sweep in
+      deployment/aws/invoke.py measures the trade-off.
+
+  EphemeralStorageMb:
+    Type: Number
+    Default: 10240
+    Description: >-
+      /tmp size in MB (512 to 10240). All intermediate files (mapprojected
+      windows, L/R/D/F, point cloud, DEM) live here; 10240 is Lambda's
+      ceiling and costs a fraction of a cent per tile above the free 512.
+
+  Timeout:
+    Type: Number
+    Default: 900
+    Description: Function timeout in seconds; 900 is Lambda's ceiling.
+
+Conditions:
+  ShouldCreateBucket: !Equals [!Ref CreateOutputBucket, "true"]
+
+Resources:
+  OutputBucket:
+    Type: AWS::S3::Bucket
+    Condition: ShouldCreateBucket
+    Properties:
+      BucketName: !Ref OutputBucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref ExecutionRoleName
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: logs-and-s3
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:*"
+              # Job outputs. Delete covers re-runs of a job prefix.
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:AbortMultipartUpload
+                Resource: !Sub "arn:aws:s3:::${OutputBucketName}/*"
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub "arn:aws:s3:::${OutputBucketName}"
+              # Inputs, read only. ListBucket is needed so that a GET on a
+              # missing key answers 404 rather than 403, and because GDAL's
+              # /vsis3/ opens a dataset with a directory listing unless
+              # GDAL_DISABLE_READDIR_ON_OPEN is set (the function sets it).
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub "arn:aws:s3:::${ImageryBucket}/*"
+                  - !Sub "arn:aws:s3:::${DemBucket}/*"
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource:
+                  - !Sub "arn:aws:s3:::${ImageryBucket}"
+                  - !Sub "arn:aws:s3:::${DemBucket}"
+              # The tile fan-out: the plan step may invoke the function itself
+              # for each tile (invoke.py does this from outside by default).
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${FunctionName}"
+
+  # The two ASP layers from slim/make_layers.sh: layer1 holds bin/, libexec/,
+  # plugins/ and share/ (about 19 MiB unzipped), layer2 holds lib/ (about
+  # 217 MiB). Together with the function zip they must stay under Lambda's
+  # 262,144,000-byte unzipped limit; make_layers.sh prints the total.
+  AspLayer1:
+    Type: AWS::Lambda::LayerVersion
+    Properties:
+      LayerName: !Sub "${FunctionName}-asp-bin"
+      Description: ASP binaries, Python drivers, CSM plugin, GDAL and PROJ data
+      Content:
+        S3Bucket: !Ref ArtifactBucket
+        S3Key: !Ref Layer1S3Key
+      CompatibleArchitectures: [!Ref Architecture]
+      CompatibleRuntimes:
+        - python3.13
+
+  AspLayer2:
+    Type: AWS::Lambda::LayerVersion
+    Properties:
+      LayerName: !Sub "${FunctionName}-asp-lib"
+      Description: ASP, VisionWorkbench and dependency shared libraries
+      Content:
+        S3Bucket: !Ref ArtifactBucket
+        S3Key: !Ref Layer2S3Key
+      CompatibleArchitectures: [!Ref Architecture]
+      CompatibleRuntimes:
+        - python3.13
+
+  StereoFn:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Ref FunctionName
+      Handler: lambda_handler.handler
+      Runtime: python3.13
+      Architectures: [!Ref Architecture]
+      MemorySize: !Ref MemorySize
+      Timeout: !Ref Timeout
+      EphemeralStorage:
+        Size: !Ref EphemeralStorageMb
+      Role: !GetAtt ExecutionRole.Arn
+      Layers: [!Ref AspLayer1, !Ref AspLayer2]
+      Environment:
+        Variables:
+          # Lambda's PATH already ends with /opt/bin, where the ASP tools are.
+          CSM_PLUGIN_PATH: /opt/plugins/usgscsm
+          # ASP finds share/gdal and share/proj next to its own bin/; these
+          # make the GDAL command-line tools in the layer agree with it.
+          GDAL_DATA: /opt/share/gdal
+          PROJ_DATA: /opt/share/proj
+          # Vertical grids (EGM2008 for the dem step) come from PROJ's CDN
+          # on demand; nothing is shipped in the layer.
+          PROJ_NETWORK: "ON"
+          # /vsis3/ tuning: open datasets without listing their "directory",
+          # and read in 1 MiB ranges rather than GDAL's 16 KiB default.
+          GDAL_DISABLE_READDIR_ON_OPEN: EMPTY_DIR
+          CPL_VSIL_CURL_CHUNK_SIZE: "1048576"
+          CPL_VSIL_CURL_CACHE_SIZE: "268435456"
+          # Writable scratch for GDAL/PROJ (the network grid cache) and ASP.
+          HOME: /tmp
+          PROJ_USER_WRITABLE_DIRECTORY: /tmp/proj
+          # The conda-built curl inside GDAL and PROJ has a CA bundle path
+          # baked in that does not exist here; without this every HTTPS
+          # request (all of S3) fails with "error adding trust anchors".
+          # This is Amazon Linux 2023's bundle.
+          CURL_CA_BUNDLE: /etc/pki/tls/certs/ca-bundle.crt
+          SSL_CERT_FILE: /etc/pki/tls/certs/ca-bundle.crt
+      Code:
+        S3Bucket: !Ref ArtifactBucket
+        S3Key: !Ref FunctionS3Key
+
+  # Tile events are dispatched asynchronously by the driver and polled for
+  # their result object. A timed-out or OOM tile is deterministic, so pin
+  # retries to 0 and keep the event age minimal so no late delivery starts
+  # after the driver has stopped waiting.
+  StereoFnAsyncConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref StereoFn
+      Qualifier: "$LATEST"
+      MaximumRetryAttempts: 0
+      MaximumEventAgeInSeconds: 60
+
+Outputs:
+  FunctionArn:
+    Description: ARN of the ASP stereo function.
+    Value: !GetAtt StereoFn.Arn
+  FunctionName:
+    Description: Name of the ASP stereo function.
+    Value: !Ref StereoFn
+  Layer1Arn:
+    Description: ARN of the published ASP bin layer version.
+    Value: !Ref AspLayer1
+  Layer2Arn:
+    Description: ARN of the published ASP lib layer version.
+    Value: !Ref AspLayer2
+  RoleArn:
+    Description: ARN of the Lambda execution role.
+    Value: !GetAtt ExecutionRole.Arn
+  OutputBucket:
+    Description: Bucket where job outputs are written.
+    Value: !Ref OutputBucketName

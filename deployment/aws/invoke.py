@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Drive the ASP stereo Lambda function through a whole job and report timings.
+
+Steps (each one invocation of the function, see lambda_handler.py):
+  dem -> [mapproject left, mapproject right (strips strategy)] -> plan -> tiles -> mosaic
+
+Tiles run concurrently (synchronous invocations in a thread pool, so errors come
+straight back). Every step's handler result is kept, and with --billing the
+CloudWatch REPORT lines (billed duration, max memory used) are fetched so the
+cost of the two strategies and of different memory sizes can be compared.
+
+Examples
+  # SpaceNet Atlanta test window, per-tile strategy, all 16 tiles
+  python3 invoke.py --job s3://my-asp-results/jobs/atl-pertile --strategy pertile \
+      --left s3://spacenet-dataset/AOIs/AOI_6_Atlanta/nadir13_catid_1030010002B7D800/PAN/AOI_6_Atlanta_Atlanta_nadir13_catid_1030010002B7D800_058332889010_01_assembly_PAN_cog.tif \
+      --left-cam s3://spacenet-dataset/.../AOI_6_Atlanta_Atlanta_nadir13_catid_1030010002B7D800_058332889010_01_assembly_PAN.XML \
+      --right ... --right-cam ... --projwin 740250 3719252 742298 3721300 --billing
+
+  # same inputs, strips strategy, only tile 10, at three memory sizes
+  python3 invoke.py ... --strategy strips --tiles 10 --memory 4096 6144 10240
+
+Only boto3 is needed. Credentials and region come from the environment / AWS_PROFILE.
+"""
+import argparse
+import concurrent.futures as cf
+import json
+import os
+import sys
+import time
+
+import boto3
+from botocore.config import Config
+
+SPACENET = "s3://spacenet-dataset/AOIs/AOI_6_Atlanta"
+DEFAULT_LEFT = f"{SPACENET}/nadir13_catid_1030010002B7D800/PAN/AOI_6_Atlanta_Atlanta_nadir13_catid_1030010002B7D800_058332889010_01_assembly_PAN_cog.tif"
+DEFAULT_LEFT_CAM = f"{SPACENET}/nadir13_catid_1030010002B7D800/PAN/AOI_6_Atlanta_Atlanta_nadir13_catid_1030010002B7D800_058332889010_01_assembly_PAN.XML"
+DEFAULT_RIGHT = f"{SPACENET}/nadir10_catid_1030010003CAF100/PAN/AOI_6_Atlanta_Atlanta_nadir10_catid_1030010003CAF100_058332854010_01_assembly_PAN_cog.tif"
+DEFAULT_RIGHT_CAM = f"{SPACENET}/nadir10_catid_1030010003CAF100/PAN/AOI_6_Atlanta_Atlanta_nadir10_catid_1030010003CAF100_058332854010_01_assembly_PAN.XML"
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--function", default=os.environ.get("ASP_FUNCTION", "asp-stereo"))
+    p.add_argument("--region", default=os.environ.get("AWS_REGION", "us-east-1"))
+    p.add_argument("--job", required=True, help="job prefix, s3://bucket/jobs/<name>")
+    p.add_argument("--strategy", choices=["pertile", "strips"], default="pertile")
+    p.add_argument("--left", default=DEFAULT_LEFT)
+    p.add_argument("--left-cam", default=DEFAULT_LEFT_CAM)
+    p.add_argument("--right", default=DEFAULT_RIGHT)
+    p.add_argument("--right-cam", default=DEFAULT_RIGHT_CAM)
+    p.add_argument("--dem", help="existing ellipsoid-height DEM (s3://...); default: run the dem step")
+    p.add_argument("--t-srs", default="EPSG:32616")
+    p.add_argument("--tr", type=float, default=0.5)
+    p.add_argument("--projwin", type=float, nargs=4, metavar=("XMIN", "YMIN", "XMAX", "YMAX"),
+                   default=[740250, 3719252, 742298, 3721300], help="output window in t_srs; the default is the 4096 px test window")
+    p.add_argument("--tile-size", type=int, default=1024)
+    p.add_argument("--padding", type=int, default=256)
+    p.add_argument("--point2dem-options", default="--tr 1.0")
+    p.add_argument("--stereo-options", nargs="*", help="override the default asp_mgm options")
+    p.add_argument("--tiles", type=int, nargs="*", help="tile indices to run (default: all)")
+    p.add_argument("--concurrency", type=int, default=16)
+    p.add_argument("--threads", type=int, help="threads for the C++ tools (default: from memory)")
+    p.add_argument("--memory", type=int, nargs="*", help="memory sizes (MB) to set on the function for the tile step; repeats the tiles at each")
+    p.add_argument("--skip", nargs="*", default=[], choices=["dem", "mapproject", "plan", "tiles", "mosaic"],
+                   help="steps to skip (their outputs must already exist under --job)")
+    p.add_argument("--billing", action="store_true", help="fetch billed duration / max memory from CloudWatch Logs")
+    p.add_argument("--report", help="write all results as JSON here")
+    return p.parse_args()
+
+
+class Fn:
+    def __init__(self, name, region):
+        self.name = name
+        cfg = Config(read_timeout=920, connect_timeout=30, retries={"max_attempts": 0})
+        self.lam = boto3.client("lambda", region_name=region, config=cfg)
+        self.logs = boto3.client("logs", region_name=region)
+
+    def invoke(self, event):
+        t0 = time.time()
+        r = self.lam.invoke(FunctionName=self.name, Payload=json.dumps(event).encode())
+        wall = time.time() - t0
+        body = json.loads(r["Payload"].read() or b"null")
+        if r.get("FunctionError"):
+            raise RuntimeError(f"{event.get('mode')} failed: {json.dumps(body)[:2000]}")
+        body["client_wall_s"] = round(wall, 2)
+        return body
+
+    def memory(self):
+        return self.lam.get_function_configuration(FunctionName=self.name)["MemorySize"]
+
+    def set_memory(self, mb):
+        self.lam.update_function_configuration(FunctionName=self.name, MemorySize=mb)
+        self.lam.get_waiter("function_updated_v2").wait(FunctionName=self.name)
+
+    def report(self, request_id, retries=12):
+        """Lambda's REPORT line for a request: billed ms, max memory MB."""
+        group = f"/aws/lambda/{self.name}"
+        for _ in range(retries):
+            ev = self.logs.filter_log_events(logGroupName=group, filterPattern=f'"REPORT RequestId: {request_id}"',
+                                             startTime=int((time.time() - 3600) * 1000))
+            for e in ev.get("events", []):
+                fields = dict(kv.strip().split(": ", 1) for kv in e["message"].replace("\n", "\t").split("\t") if ": " in kv)
+                return {"billed_ms": float(fields.get("Billed Duration", "0 ms").split()[0]),
+                        "duration_ms": float(fields.get("Duration", "0 ms").split()[0]),
+                        "max_memory_mb": float(fields.get("Max Memory Used", "0 MB").split()[0]),
+                        "init_ms": float(fields.get("Init Duration", "0 ms").split()[0])}
+            time.sleep(5)
+        return {}
+
+
+def main():
+    a = parse_args()
+    fn = Fn(a.function, a.region)
+    results = {"job": a.job, "strategy": a.strategy, "function": a.function, "steps": []}
+    common = {"job": a.job, "left_image": a.left, "right_image": a.right, "left_camera": a.left_cam,
+              "right_camera": a.right_cam, "t_srs": a.t_srs, "tr": a.tr, "projwin": a.projwin,
+              "tile_size": a.tile_size, "tile_padding": a.padding, "point2dem_options": a.point2dem_options}
+    if a.stereo_options:
+        common["stereo_options"] = a.stereo_options
+    if a.threads:
+        common["threads"] = a.threads
+
+    def step(name, event):
+        print(f"--> {name}", flush=True)
+        r = fn.invoke(event)
+        if a.billing and r.get("request_id"):
+            r["billing"] = fn.report(r["request_id"])
+        r["step"] = name
+        results["steps"].append(r)
+        b = r.get("billing", {})
+        extra = f", billed {b['billed_ms']/1000:.1f} s, max mem {b['max_memory_mb']:.0f} MB" if b else ""
+        print(f"    {name}: handler {r.get('wall_s')} s, client {r['client_wall_s']} s, "
+              f"tools peak RSS {r.get('max_rss_mb')} MB{extra}", flush=True)
+        return r
+
+    if a.dem:
+        common["dem"] = a.dem
+    elif "dem" not in a.skip:
+        r = step("dem", {"mode": "dem", **common})
+        common["dem"] = r["dem"]
+    else:
+        common["dem"] = f"{a.job.rstrip('/')}/dem.tif"
+
+    if a.strategy == "strips" and "mapproject" not in a.skip:
+        with cf.ThreadPoolExecutor(2) as ex:
+            list(ex.map(lambda w: step(f"mapproject_{w}", {"mode": "mapproject", "which": w, **common}), ["left", "right"]))
+
+    if "plan" not in a.skip:
+        plan = step("plan", {"mode": "plan", "strategy": a.strategy, **common})
+        n_tiles = plan["n_tiles"]
+    else:
+        s3 = boto3.client("s3", region_name=a.region)
+        b, k = a.job[5:].split("/", 1)
+        n_tiles = json.loads(s3.get_object(Bucket=b, Key=k.rstrip("/") + "/plan.json")["Body"].read())["n_tiles"]
+    tiles = a.tiles if a.tiles else list(range(n_tiles))
+
+    if "tiles" not in a.skip:
+        memories = a.memory or [None]
+        original = fn.memory() if a.memory else None
+        try:
+            for mem in memories:
+                if mem:
+                    print(f"--> setting memory to {mem} MB", flush=True)
+                    fn.set_memory(mem)
+                label = f"tiles@{mem or fn.memory()}MB"
+                t0 = time.time()
+                with cf.ThreadPoolExecutor(a.concurrency) as ex:
+                    futs = {ex.submit(step, f"tile_{i:04d}@{mem or 'cfg'}", {"mode": "tile", "job": a.job, "index": i,
+                                                                            **({"threads": a.threads} if a.threads else {})}): i for i in tiles}
+                    done = [f.result() for f in cf.as_completed(futs)]
+                walls = [d["wall_s"] for d in done]
+                bill = [d["billing"]["billed_ms"] / 1000 for d in done if d.get("billing")]
+                gbs = sum(bill) * (mem or fn.memory()) / 1024 if bill else None
+                print(f"    {label}: {len(done)} tiles in {time.time()-t0:.0f} s wall; per tile mean {sum(walls)/len(walls):.1f} s, "
+                      f"max {max(walls):.1f} s" + (f"; billed {sum(bill):.0f} s = {gbs:.0f} GB-s" if gbs else ""), flush=True)
+                results.setdefault("sweeps", []).append({"memory_mb": mem or fn.memory(), "n": len(done), "wall_mean_s": sum(walls) / len(walls),
+                                                         "wall_max_s": max(walls), "billed_s": sum(bill) if bill else None, "gb_s": gbs})
+        finally:
+            if original and fn.memory() != original:
+                print(f"--> restoring memory to {original} MB", flush=True)
+                fn.set_memory(original)
+
+    if "mosaic" not in a.skip:
+        step("mosaic", {"mode": "mosaic", "job": a.job})
+
+    if a.report:
+        with open(a.report, "w") as f:
+            json.dump(results, f, indent=1, sort_keys=True)
+        print(f"report written to {a.report}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

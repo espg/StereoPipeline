@@ -1,0 +1,636 @@
+"""ASP stereo tiles on AWS Lambda.
+
+One function, dispatched on event["mode"]:
+
+  dem         select the Copernicus GLO-30 tiles covering the strips' footprint,
+              mosaic and clip them, convert EGM2008 heights to WGS84 ellipsoid
+              heights (PROJ, network grid), write <job>/dem.tif
+  mapproject  mapproject one full strip onto the DEM, write <job>/<which>_map.tif
+              as a cloud-optimized GeoTIFF ("strips" strategy)
+  plan        write the tile list and the per-image statistics that every tile
+              shares, plus <job>/plan.json
+  tile        run stereo_tile for one tile (pprc through point2dem), upload the
+              tile products to <job>/tiles/<index>/
+  mosaic      dem_mosaic over the tile DEMs, write <job>/mosaic/run-DEM.tif
+
+Two strategies for how a tile gets its mapprojected pixels, chosen in the plan:
+
+  strips      the whole strips are mapprojected once (mapproject mode) and every
+              tile reads its window plus padding straight from S3 through GDAL's
+              /vsis3/ (about 27 MB per 1024 px tile with 256 px padding); the
+              statistics come from stereo_pprc --stop-after-stats on the full
+              mapprojected images, exactly as stereo_dist does
+  pertile     each tile mapprojects only its own padded window, on a grid the
+              plan fixed from mapproject_single --query-projection; the
+              statistics come from a coarse mapprojection of the overlap
+
+A job is a prefix, s3://bucket/jobs/<name>/ or a local directory (for tests
+in the Lambda base image without AWS). All inputs may be s3:// URLs, http(s)
+URLs or local paths; GDAL reads the remote ones through /vsis3/ and /vsicurl/.
+Everything the C++ tools write lands in /tmp.
+
+Only the standard library and boto3 (provided by the Lambda runtime) are
+used; the ASP tools come from the two layers under /opt.
+"""
+import glob
+import json
+import math
+import os
+import re
+import resource
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+TMP = os.environ.get("ASP_LAMBDA_TMP", "/tmp")
+VCPU_MB = 1769  # Lambda allocates one vCPU per 1769 MB of memory
+
+# The conda-built GDAL/PROJ/curl stack has a CA bundle path baked in that
+# does not exist outside the build machine; point it at the one we have.
+for _ca in ("/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/certs/ca-certificates.crt"):
+    if os.path.exists(_ca):
+        os.environ.setdefault("CURL_CA_BUNDLE", _ca)
+        os.environ.setdefault("SSL_CERT_FILE", _ca)
+        break
+os.environ.setdefault("HOME", TMP)
+os.environ.setdefault("PROJ_USER_WRITABLE_DIRECTORY", os.path.join(TMP, "proj"))
+os.environ.setdefault("GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR")
+os.environ.setdefault("CPL_VSIL_CURL_CHUNK_SIZE", "1048576")
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+# --------------------------------------------------------------------------
+# storage: s3://, http(s):// and local paths behind one small interface
+# --------------------------------------------------------------------------
+_s3 = None
+
+
+def s3():
+    global _s3
+    if _s3 is None:
+        import boto3
+        _s3 = boto3.client("s3")
+    return _s3
+
+
+def is_s3(url):
+    return url.startswith("s3://")
+
+
+def is_http(url):
+    return url.startswith(("http://", "https://"))
+
+
+def split_s3(url):
+    p = urllib.parse.urlparse(url)
+    return p.netloc, p.path.lstrip("/")
+
+
+def join(url, *parts):
+    return url.rstrip("/") + "/" + "/".join(str(p).strip("/") for p in parts)
+
+
+def gdal_path(url):
+    """The path GDAL opens: /vsis3/ or /vsicurl/ for remote inputs."""
+    if is_s3(url):
+        b, k = split_s3(url)
+        return f"/vsis3/{b}/{k}"
+    if is_http(url):
+        return "/vsicurl/" + url
+    return url
+
+
+def fetch(url, dst):
+    os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+    if is_s3(url):
+        b, k = split_s3(url)
+        s3().download_file(b, k, dst)
+    elif is_http(url):
+        urllib.request.urlretrieve(url, dst)
+    else:
+        shutil.copyfile(url, dst)
+    return dst
+
+
+def put(src, url):
+    if is_s3(url):
+        b, k = split_s3(url)
+        s3().upload_file(src, b, k)
+    else:
+        os.makedirs(os.path.dirname(url) or ".", exist_ok=True)
+        shutil.copyfile(src, url)
+    return url
+
+
+def exists(url):
+    if is_s3(url):
+        b, k = split_s3(url)
+        try:
+            s3().head_object(Bucket=b, Key=k)
+            return True
+        except Exception as e:
+            if "404" in str(e) or "Not Found" in str(e):
+                return False
+            # No credentials or no permission: public buckets answer an
+            # unsigned HEAD on their website endpoint (S3 redirects to the
+            # bucket's region; urllib follows).
+            return exists(f"https://{b}.s3.amazonaws.com/{k}")
+    if is_http(url):
+        try:
+            req = urllib.request.Request(url, method="HEAD")
+            return urllib.request.urlopen(req, timeout=20).status == 200
+        except Exception:
+            return False
+    return os.path.exists(url)
+
+
+def list_files(url_prefix):
+    """All objects under a prefix (recursive), as URLs."""
+    if is_s3(url_prefix):
+        b, k = split_s3(url_prefix)
+        k = k.rstrip("/") + "/"
+        out = []
+        for page in s3().get_paginator("list_objects_v2").paginate(Bucket=b, Prefix=k):
+            out += [f"s3://{b}/{o['Key']}" for o in page.get("Contents", [])]
+        return out
+    return [os.path.join(r, f) for r, _, fs in os.walk(url_prefix) for f in fs]
+
+
+def put_json(obj, url):
+    tmp = os.path.join(TMP, "put.json")
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=1, sort_keys=True)
+    return put(tmp, url)
+
+
+def get_json(url):
+    tmp = os.path.join(TMP, "get.json")
+    fetch(url, tmp)
+    with open(tmp) as f:
+        return json.load(f)
+
+
+# --------------------------------------------------------------------------
+# running the ASP and GDAL tools
+# --------------------------------------------------------------------------
+def tool(name):
+    for d in os.environ.get("PATH", "").split(os.pathsep) + ["/opt/bin"]:
+        p = os.path.join(d, name)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    raise RuntimeError(f"tool not found on PATH: {name}")
+
+
+def run(cmd, cwd=None, logfile=None, check=True):
+    """Run a command, append its output to logfile, return (seconds, output)."""
+    cmd = [str(c) for c in cmd]
+    log("+ " + " ".join(cmd))
+    t0 = time.time()
+    p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    dt = time.time() - t0
+    if logfile:
+        with open(logfile, "a") as f:
+            f.write("+ " + " ".join(cmd) + "\n" + p.stdout + f"\n[exit {p.returncode}, {dt:.1f} s]\n")
+    if check and p.returncode != 0:
+        tail = "\n".join(p.stdout.strip().splitlines()[-25:])
+        raise RuntimeError(f"{os.path.basename(cmd[0])} failed ({p.returncode}) after {dt:.1f} s:\n{tail}")
+    return dt, p.stdout
+
+
+def parse_kv(output):
+    """key,value lines from mapproject_single --query-projection and stereo_parse."""
+    kv = {}
+    for line in output.splitlines():
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*),(.*)$", line.strip())
+        if m:
+            kv[m.group(1)] = m.group(2).strip()
+    return kv
+
+
+def n_threads(event, context):
+    if event.get("threads"):
+        return int(event["threads"])
+    if os.environ.get("ASP_LAMBDA_THREADS"):
+        return int(os.environ["ASP_LAMBDA_THREADS"])
+    mem = int(getattr(context, "memory_limit_in_mb", 0) or 0)
+    return max(1, round(mem / VCPU_MB)) if mem else os.cpu_count() or 2
+
+
+def max_rss_mb():
+    """Peak resident size of the tools run so far, in MB (Linux reports KB)."""
+    return resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024.0
+
+
+def fresh_workdir(name):
+    """A clean work directory under /tmp; warm containers keep /tmp between invocations."""
+    for d in glob.glob(os.path.join(TMP, "job-*")):
+        shutil.rmtree(d, ignore_errors=True)
+    d = os.path.join(TMP, "job-" + re.sub(r"[^A-Za-z0-9_.-]", "_", name))
+    os.makedirs(os.path.join(d, "dist"), exist_ok=True)
+    return d
+
+
+def disk_free_mb(path):
+    st = os.statvfs(path)
+    return st.f_bavail * st.f_frsize / 2**20
+
+
+# --------------------------------------------------------------------------
+# shared pieces
+# --------------------------------------------------------------------------
+def dg_footprint(camera_xmls):
+    """Lon/lat bounding box of DigitalGlobe strips from the corner tags of their XML."""
+    lons, lats = [], []
+    for path in camera_xmls:
+        root = ET.parse(path).getroot()
+        for corner in ("UL", "UR", "LR", "LL"):
+            lon = root.find(f".//{corner}LON")
+            lat = root.find(f".//{corner}LAT")
+            if lon is None or lat is None:
+                raise RuntimeError(f"{path}: no {corner}LON/{corner}LAT corner tags")
+            lons.append(float(lon.text))
+            lats.append(float(lat.text))
+    return [min(lons), min(lats), max(lons), max(lats)]
+
+
+CAMERA_DIR = os.path.join(TMP, "cameras")
+
+
+def camera_local(url):
+    """Fetch a camera file to a path that is the same in every invocation.
+
+    ASP writes the camera path into the mapprojected image's metadata and
+    loads the camera from that path again in the stereo steps, so the
+    mapproject, plan and tile invocations must all see it at one place."""
+    dst = os.path.join(CAMERA_DIR, os.path.basename(url))
+    if not os.path.exists(dst):
+        fetch(url, dst)
+    return dst
+
+
+def cameras_local(event, work=None):
+    return [camera_local(event["left_camera"]), camera_local(event["right_camera"])]
+
+
+def mapproject_cmd(threads, t_srs, tr, dem, image, camera, out, projwin=None, extra=()):
+    cmd = [tool("mapproject_single"), "--threads", threads, "--t_srs", t_srs, "--tr", tr]
+    if projwin:
+        cmd += ["--t_projwin"] + [repr(float(v)) for v in projwin]
+    cmd += list(extra) + [gdal_path(dem), gdal_path(image), camera, out]
+    return cmd
+
+
+def default_stereo_options(tile_size, padding):
+    # MGM needs the correlation tile to hold the whole padded tile (see NOTES).
+    return ["--stereo-algorithm", "asp_mgm", "--corr-tile-size", str(tile_size + 2 * padding)]
+
+
+# --------------------------------------------------------------------------
+# mode: dem
+# --------------------------------------------------------------------------
+def cop30_tile_name(lat, lon):
+    ns = "N" if lat >= 0 else "S"
+    ew = "E" if lon >= 0 else "W"
+    return f"Copernicus_DSM_COG_10_{ns}{abs(lat):02d}_00_{ew}{abs(lon):03d}_00_DEM"
+
+
+def mode_dem(event, context):
+    """Ellipsoid-height DEM for the strips' footprint from Copernicus GLO-30 tiles."""
+    job = event["job"]
+    work = fresh_workdir("dem")
+    logfile = os.path.join(work, "dem.log")
+    t0 = time.time()
+    if event.get("footprint"):
+        bbox = [float(v) for v in event["footprint"]]
+    else:
+        bbox = dg_footprint(cameras_local(event, work))
+    margin = float(event.get("margin_deg", 0.01))
+    bbox = [bbox[0] - margin, bbox[1] - margin, bbox[2] + margin, bbox[3] + margin]
+    bucket = event.get("dem_bucket", "copernicus-dem-30m")
+    names = [cop30_tile_name(lat, lon)
+             for lat in range(math.floor(bbox[1]), math.floor(bbox[3]) + 1)
+             for lon in range(math.floor(bbox[0]), math.floor(bbox[2]) + 1)]
+    srcs = []
+    for n in names:
+        url = f"s3://{bucket}/{n}/{n}.tif"
+        if exists(url):
+            srcs.append(gdal_path(url))
+        else:
+            log(f"no DEM tile {n} (ocean or outside coverage)")
+    if not srcs:
+        raise RuntimeError(f"no Copernicus tiles found for footprint {bbox}")
+    vrt = os.path.join(work, "dem.vrt")
+    out = os.path.join(work, "dem.tif")
+    timings = {}
+    timings["buildvrt"], _ = run([tool("gdalbuildvrt"), "-q", vrt] + srcs, logfile=logfile)
+    # Clip on the source pixel grid, so pixels are copied rather than
+    # resampled onto a shifted grid: snap the window to the VRT's origin and
+    # resolution (Copernicus tiles sit half a pixel off whole-degree lines,
+    # so gdalwarp's -tap would not do). Horizontal CRS unchanged; the vertical
+    # part goes from EGM2008 height (EPSG:3855) to WGS84 ellipsoid height
+    # (EPSG:4979), with PROJ fetching the EGM2008 grid over its CDN
+    # (PROJ_NETWORK=ON).
+    _, info = run([tool("gdalinfo"), vrt], logfile=logfile)
+    m = re.search(r"Origin = \(([-0-9.e]+),([-0-9.e]+)\)", info)
+    r = re.search(r"Pixel Size = \(([-0-9.e]+),([-0-9.e]+)\)", info)
+    if not m or not r:
+        raise RuntimeError("could not read the DEM origin and pixel size from gdalinfo")
+    ox, oy = float(m.group(1)), float(m.group(2))
+    xres, yres = abs(float(r.group(1))), abs(float(r.group(2)))
+    te = [ox + math.floor((bbox[0] - ox) / xres) * xres, oy - math.ceil((oy - bbox[1]) / yres) * yres,
+          ox + math.ceil((bbox[2] - ox) / xres) * xres, oy - math.floor((oy - bbox[3]) / yres) * yres]
+    warped = os.path.join(work, "dem_warp.tif")
+    timings["warp"], _ = run([tool("gdalwarp"), "-q", "-overwrite",
+                              "-te", te[0], te[1], te[2], te[3], "-tr", xres, yres,
+                              "-s_srs", "EPSG:4326+3855", "-t_srs", "EPSG:4326+4979",
+                              "-r", "near", "-of", "GTiff", vrt, warped], logfile=logfile)
+    # gdalbuildvrt drops AREA_OR_POINT; Copernicus tiles are PixelIsPoint and
+    # ASP applies a half-pixel shift to Point rasters, so the flag must follow
+    # the source or every DEM sample lands half a pixel off.
+    _, info = run([tool("gdalinfo"), srcs[0]], logfile=logfile)
+    aop = re.search(r"AREA_OR_POINT=(\w+)", info)
+    timings["finalize"], _ = run([tool("gdal_translate"), "-q", "-mo", f"AREA_OR_POINT={aop.group(1) if aop else 'Area'}",
+                                  "-co", "TILED=YES", "-co", "COMPRESS=DEFLATE",
+                                  "-co", "BLOCKXSIZE=256", "-co", "BLOCKYSIZE=256", warped, out], logfile=logfile)
+    dem_url = join(job, "dem.tif")
+    put(out, dem_url)
+    put(logfile, join(job, "logs", "dem.log"))
+    return {"mode": "dem", "dem": dem_url, "footprint": bbox, "tiles": names,
+            "bytes": os.path.getsize(out), "timings_s": timings,
+            "wall_s": round(time.time() - t0, 2), "max_rss_mb": round(max_rss_mb())}
+
+
+# --------------------------------------------------------------------------
+# mode: mapproject (one full strip, "strips" strategy)
+# --------------------------------------------------------------------------
+def mode_mapproject(event, context):
+    job = event["job"]
+    which = event["which"]  # left | right
+    work = fresh_workdir("map-" + which)
+    logfile = os.path.join(work, f"mapproject_{which}.log")
+    threads = n_threads(event, context)
+    t0 = time.time()
+    image = event[f"{which}_image"]
+    cam = camera_local(event[f"{which}_camera"])
+    dem = event.get("dem") or join(job, "dem.tif")
+    raw = os.path.join(work, f"{which}_map_raw.tif")
+    out = os.path.join(work, f"{which}_map.tif")
+    timings = {}
+    timings["mapproject"], _ = run(mapproject_cmd(threads, event.get("t_srs", "EPSG:32616"),
+                                                  event.get("tr", 0.5), dem, image, cam,
+                                                  raw if event.get("cog", True) else out,
+                                                  event.get("projwin"), event.get("mapproject_options", [])),
+                                   cwd=work, logfile=logfile)
+    if event.get("cog", True):
+        # Cloud-optimized layout: tiled, offsets up front, no overviews (stereo
+        # reads full resolution only). ASP's own output is already 256x256
+        # tiled LZW; this mainly moves the directory to the front.
+        timings["cog"], _ = run([tool("gdal_translate"), "-q", "-of", "COG", "-co", "COMPRESS=LZW",
+                                 "-co", "BLOCKSIZE=256", "-co", "OVERVIEWS=NONE", raw, out], logfile=logfile)
+        os.remove(raw)
+    url = join(job, f"{which}_map.tif")
+    put(out, url)
+    put(logfile, join(job, "logs", f"mapproject_{which}.log"))
+    return {"mode": "mapproject", "which": which, "output": url, "bytes": os.path.getsize(out),
+            "threads": threads, "timings_s": timings, "wall_s": round(time.time() - t0, 2),
+            "max_rss_mb": round(max_rss_mb())}
+
+
+# --------------------------------------------------------------------------
+# mode: plan
+# --------------------------------------------------------------------------
+def mode_plan(event, context):
+    job = event["job"]
+    strategy = event.get("strategy", "pertile")
+    work = fresh_workdir("plan")
+    dist = os.path.join(work, "dist")
+    logfile = os.path.join(work, "plan.log")
+    threads = n_threads(event, context)
+    t0 = time.time()
+    lcam, rcam = cameras_local(event, work)
+    dem = event.get("dem") or join(job, "dem.tif")
+    t_srs = event.get("t_srs", "EPSG:32616")
+    tr = float(event.get("tr", 0.5))
+    T = int(event.get("tile_size", 1024))
+    P = int(event.get("tile_padding", 256))
+    stereo_options = event.get("stereo_options") or default_stereo_options(T, P)
+    projwin = event.get("projwin")
+    timings = {}
+    plan = {"job": job, "strategy": strategy, "dem": dem, "t_srs": t_srs, "tr": tr,
+            "tile_size": T, "tile_padding": P, "stereo_options": stereo_options,
+            "point2dem_options": event.get("point2dem_options", "--tr 1.0"),
+            "left_camera": event["left_camera"], "right_camera": event["right_camera"],
+            "left_image": event.get("left_image"), "right_image": event.get("right_image"),
+            "mapproject_options": event.get("mapproject_options", [])}
+
+    if strategy == "strips":
+        # Mapprojected strips written by the mapproject mode.
+        lmap, rmap = join(job, "left_map.tif"), join(job, "right_map.tif")
+        for u in (lmap, rmap):
+            if not exists(u):
+                raise RuntimeError(f"strips strategy needs {u}; run mode=mapproject first")
+        common = [gdal_path(lmap), gdal_path(rmap), lcam, rcam, "dist/run", "--dem", gdal_path(dem)] + stereo_options
+        # stereo_parse writes dist/run-distTileList.txt from the overlap of the two georefs.
+        timings["tile_list"], _ = run([tool("stereo_parse")] + common +
+                                      ["--stereo-dist-tile-params", T, P], cwd=work, logfile=logfile)
+        # Image statistics over the full mapprojected images, as stereo_dist does.
+        timings["stats"], _ = run([tool("stereo_pprc"), "--stop-after-stats", "--threads", threads] + common,
+                                  cwd=work, logfile=logfile)
+        tiles = []
+        with open(os.path.join(dist, "run-distTileList.txt")) as f:
+            for i, line in enumerate(l for l in f if l.strip()):
+                x, y, w, h, p = [int(v) for v in line.split()]
+                tiles.append({"index": i, "x": x, "y": y, "w": w, "h": h, "padding": p})
+        plan.update({"left_map": lmap, "right_map": rmap})
+    elif strategy == "pertile":
+        # Fix one output grid from the two strips' projected boxes, lay the
+        # tiles over their overlap, and record each tile's padded window in
+        # projected coordinates for its own mapproject_single call.
+        boxes = []
+        for img, cam in ((event["left_image"], lcam), (event["right_image"], rcam)):
+            dt, out = run([tool("mapproject_single"), "--query-projection", "--t_srs", t_srs, "--tr", tr,
+                           gdal_path(dem), gdal_path(img), cam, os.path.join(work, "q.tif")],
+                          cwd=work, logfile=logfile)
+            timings["query_" + os.path.basename(img)] = dt
+            kv = parse_kv(out)
+            boxes.append([float(kv["proj_box_xmin"]), float(kv["proj_box_ymin"]),
+                          float(kv["proj_box_xmax"]), float(kv["proj_box_ymax"])])
+        box = [max(boxes[0][0], boxes[1][0]), max(boxes[0][1], boxes[1][1]),
+               min(boxes[0][2], boxes[1][2]), min(boxes[0][3], boxes[1][3])]
+        if projwin:
+            pw = [float(v) for v in projwin]
+            box = [max(box[0], pw[0]), max(box[1], pw[1]), min(box[2], pw[2]), min(box[3], pw[3])]
+        if box[0] >= box[2] or box[1] >= box[3]:
+            raise RuntimeError(f"strips do not overlap (boxes {boxes}, projwin {projwin})")
+        x0 = math.floor(box[0] / tr) * tr
+        y1 = math.ceil(box[3] / tr) * tr
+        W = int(math.ceil((box[2] - x0) / tr))
+        H = int(math.ceil((y1 - box[1]) / tr))
+        grid = {"x0": x0, "y1": y1, "width": W, "height": H, "projwin": [x0, y1 - H * tr, x0 + W * tr, y1]}
+        tiles = []
+        for iy in range(math.ceil(H / T)):
+            for ix in range(math.ceil(W / T)):
+                x, y = ix * T, iy * T
+                w, h = min(T, W - x), min(T, H - y)
+                tiles.append({"index": len(tiles), "x": x, "y": y, "w": w, "h": h, "padding": P,
+                              # xmin ymin xmax ymax of the padded window, on the grid
+                              "projwin": [x0 + (x - P) * tr, y1 - (y + h + P) * tr,
+                                          x0 + (x + w + P) * tr, y1 - (y - P) * tr]})
+        with open(os.path.join(dist, "run-distTileList.txt"), "w") as f:
+            for t in tiles:
+                f.write(f"{t['x']} {t['y']} {t['w']} {t['h']} {P}\n")
+        # Statistics from a coarse mapprojection of the overlap (stereo_dist
+        # samples about a million pixels of the full-resolution images; this
+        # samples the same scene at stats_tr). Output names must be
+        # left_map/right_map: stereo_pprc names the stats after the image.
+        stats_tr = float(event.get("stats_tr", tr * 16))
+        for which, img, cam in (("left", event["left_image"], lcam), ("right", event["right_image"], rcam)):
+            timings[f"coarse_map_{which}"], _ = run(
+                mapproject_cmd(threads, t_srs, stats_tr, dem, img, cam, os.path.join(work, f"{which}_map.tif"),
+                               grid["projwin"], plan["mapproject_options"]), cwd=work, logfile=logfile)
+        timings["stats"], _ = run([tool("stereo_pprc"), "--stop-after-stats", "--threads", threads,
+                                   "left_map.tif", "right_map.tif", lcam, rcam, "dist/run",
+                                   "--dem", gdal_path(dem)] + stereo_options, cwd=work, logfile=logfile)
+        plan.update({"grid": grid, "stats_tr": stats_tr, "proj_boxes": boxes})
+    else:
+        raise RuntimeError(f"unknown strategy {strategy!r} (strips | pertile)")
+
+    shared = {}
+    for f in ("run-distTileList.txt", "run-left_map-stats.tif", "run-right_map-stats.tif"):
+        p = os.path.join(dist, f)
+        if not os.path.exists(p):
+            raise RuntimeError(f"plan did not produce {f}")
+        shared[f] = put(p, join(job, "shared", f))
+    plan.update({"tiles": tiles, "shared": shared, "n_tiles": len(tiles)})
+    put_json(plan, join(job, "plan.json"))
+    put(logfile, join(job, "logs", "plan.log"))
+    return {"mode": "plan", "strategy": strategy, "n_tiles": len(tiles), "plan": join(job, "plan.json"),
+            "threads": threads, "timings_s": timings, "wall_s": round(time.time() - t0, 2),
+            "max_rss_mb": round(max_rss_mb())}
+
+
+# --------------------------------------------------------------------------
+# mode: tile
+# --------------------------------------------------------------------------
+def mode_tile(event, context):
+    job = event["job"]
+    index = int(event["index"])
+    plan = event.get("plan") or get_json(join(job, "plan.json"))
+    t = plan["tiles"][index]
+    work = fresh_workdir(f"tile-{index:04d}")
+    dist = os.path.join(work, "dist")
+    logfile = os.path.join(work, "tile.log")
+    threads = n_threads(event, context)
+    t0 = time.time()
+    timings = {}
+    # Shared state: cameras, the two stats files and the tile list.
+    cams = [camera_local(plan["left_camera"]), camera_local(plan["right_camera"])]
+    for name, url in plan["shared"].items():
+        fetch(url, os.path.join(dist, name))
+    dem = gdal_path(plan["dem"])
+    P = t["padding"]
+
+    if plan["strategy"] == "strips":
+        left, right = gdal_path(plan["left_map"]), gdal_path(plan["right_map"])
+        tile_index = index
+    else:
+        # Mapproject just this tile's padded window; inside that small image
+        # the tile sits at (P, P), so stereo_tile gets a one-line tile list.
+        for which, img, cam in (("left", plan["left_image"], cams[0]), ("right", plan["right_image"], cams[1])):
+            timings[f"mapproject_{which}"], _ = run(
+                mapproject_cmd(threads, plan["t_srs"], plan["tr"], plan["dem"], img, cam,
+                               os.path.join(work, f"{which}_map.tif"), t["projwin"], plan.get("mapproject_options", [])),
+                cwd=work, logfile=logfile)
+        with open(os.path.join(dist, "run-distTileList.txt"), "w") as f:
+            f.write(f"{P} {P} {t['w']} {t['h']} {P}\n")
+        left, right = "left_map.tif", "right_map.tif"
+        tile_index = 0
+
+    cmd = [sys.executable, tool("stereo_tile"), "--tile-index", tile_index,
+           "--entry-point", int(event.get("entry_point", 0)), "--stop-point", int(event.get("stop_point", 9)),
+           "--threads", threads, "--dem", dem, "--point2dem-options=" + plan["point2dem_options"]]
+    cmd += plan["stereo_options"] + [left, right, cams[0], cams[1], "dist/run"]
+    timings["stereo_tile"], _ = run(cmd, cwd=work, logfile=logfile)
+
+    # Upload the requested products from the tile directory.
+    tile_dirs = [d for d in glob.glob(os.path.join(dist, "run-*_*_*_*")) if os.path.isdir(d)]
+    if len(tile_dirs) != 1:
+        raise RuntimeError(f"expected one tile directory, found {tile_dirs}")
+    tdir = tile_dirs[0]
+    keep = event.get("keep", ["run-DEM.tif", "run-PC.tif", "run-F.tif", "run-IntersectionErr.tif"])
+    out_prefix = join(job, "tiles", f"{index:04d}")
+    uploaded = {}
+    for f in sorted(os.listdir(tdir)):
+        p = os.path.join(tdir, f)
+        if os.path.isfile(p) and not os.path.islink(p) and (f in keep or f.endswith(".txt")):
+            uploaded[f] = os.path.getsize(p)
+            put(p, join(out_prefix, f))
+    put(logfile, join(out_prefix, "tile.log"))
+    result = {"mode": "tile", "index": index, "strategy": plan["strategy"], "tile": t,
+              "tile_dir": os.path.basename(tdir), "output": out_prefix, "uploaded": uploaded,
+              "threads": threads, "timings_s": timings, "wall_s": round(time.time() - t0, 2),
+              "max_rss_mb": round(max_rss_mb()), "tmp_free_mb": round(disk_free_mb(TMP))}
+    put_json(result, join(job, "results", f"tile-{index:04d}.json"))
+    return result
+
+
+# --------------------------------------------------------------------------
+# mode: mosaic
+# --------------------------------------------------------------------------
+def mode_mosaic(event, context):
+    job = event["job"]
+    product = event.get("product", "DEM")
+    work = fresh_workdir("mosaic")
+    logfile = os.path.join(work, "mosaic.log")
+    threads = n_threads(event, context)
+    t0 = time.time()
+    urls = sorted(u for u in list_files(join(job, "tiles")) if u.endswith(f"run-{product}.tif"))
+    if not urls:
+        raise RuntimeError(f"no tile products run-{product}.tif under {join(job, 'tiles')}")
+    local = []
+    for u in urls:
+        tile = u.rstrip("/").split("/")[-2]
+        local.append(fetch(u, os.path.join(work, "in", f"{tile}-{product}.tif")))
+    lst = os.path.join(work, "dem_list.txt")
+    with open(lst, "w") as f:
+        f.write("\n".join(local) + "\n")
+    out = os.path.join(work, f"run-{product}.tif")
+    timings = {}
+    timings["dem_mosaic"], _ = run([tool("dem_mosaic"), "--threads", threads, "--dem-list", lst, "-o", out] +
+                                   event.get("dem_mosaic_options", []), cwd=work, logfile=logfile)
+    url = put(out, join(job, "mosaic", f"run-{product}.tif"))
+    put(logfile, join(job, "logs", f"mosaic_{product}.log"))
+    return {"mode": "mosaic", "product": product, "n_inputs": len(urls), "output": url,
+            "bytes": os.path.getsize(out), "threads": threads, "timings_s": timings,
+            "wall_s": round(time.time() - t0, 2), "max_rss_mb": round(max_rss_mb())}
+
+
+MODES = {"dem": mode_dem, "mapproject": mode_mapproject, "plan": mode_plan,
+         "tile": mode_tile, "mosaic": mode_mosaic}
+
+
+def handler(event, context=None):
+    mode = event.get("mode")
+    if mode not in MODES:
+        raise ValueError(f"event.mode must be one of {sorted(MODES)}, got {mode!r}")
+    log(f"mode={mode} job={event.get('job')} memory={getattr(context, 'memory_limit_in_mb', '?')} MB "
+        f"request={getattr(context, 'aws_request_id', '-')}")
+    result = MODES[mode](event, context)
+    result["memory_limit_mb"] = getattr(context, "memory_limit_in_mb", None)
+    result["request_id"] = getattr(context, "aws_request_id", None)
+    log(json.dumps(result, sort_keys=True))
+    return result
+
+
+if __name__ == "__main__":
+    # Local use: python3 lambda_handler.py '<json event>' (or a path to a JSON file).
+    arg = sys.argv[1]
+    ev = json.load(open(arg)) if os.path.exists(arg) else json.loads(arg)
+    print(json.dumps(handler(ev), indent=1, sort_keys=True))

@@ -909,3 +909,43 @@ Final zips (`~/ignore/asp-slim/layers`, the stand-in zips moved to
 86486918 bytes (sha256 fcee7ab9...); **235.2 MiB unzipped, 2 of 5 layers.**
 Not done, by request: `share/gdal` prune (NITF may be needed). Open
 option: the AspRig split (about 18 MiB more).
+
+## Probe: tile inputs over GDAL virtual paths (for a Lambda design without EFS)
+
+Question: can `stereo_tile` read the two mapprojected images and the DEM
+from S3 through GDAL's `/vsis3/` instead of a shared filesystem? Tested with
+`/vsicurl/http://127.0.0.1:8008/...` against a Range-capable HTTP server
+(`RangeHTTPServer`; Python's `http.server` has no Range support and GDAL
+refuses it) in the work container, netlib tree, tile 10, 6 threads.
+
+- `mapproject_single` with the DEM and the raw image as `/vsicurl/` URLs:
+  works unchanged. 7.8 s (7.4 s local), output pixel checksum identical to
+  the local run; only the recorded input paths in the metadata differ.
+- `stereo_tile` with `/vsicurl/` images: "Cannot find the file".
+  `asp::separate_images_from_cameras` (`Core/FileUtils.cc`) used
+  `fs::exists`, although the same file already defines `isVsiPath` and
+  `fileExists` (via `VSIStatExL`). One-line fix: use `fileExists`.
+  Commit "Accept GDAL virtual paths when checking that stereo inputs exist".
+- With that, the tile runs and DEM, PC and F are byte-identical to master
+  (66.8 s vs 63.5 s local, same memory), but it fetched 145 MB, the whole
+  of both 72 MB images. Per step (loopback bytes): pprc 145.2 MB, corr 0.2,
+  blend/rfne/fltr/tri/point2dem 0.1 each. Cause: `first_is_newer` (same
+  file) used `boost::filesystem` for the stats-file freshness check, which
+  reports a URL as absent, so `stereo_pprc` recomputed the image statistics
+  over the full images ("Computing statistics for /vsicurl/...") instead of
+  reading the symlinked stats. Fix: `fileModTime` helper using `VSIStatL`,
+  `first_is_newer` uses `fileExists`/`fileModTime`. Commit "Use GDAL
+  virtual stat in the stats-file freshness check".
+- Final: full tile over `/vsicurl/`, 63.3 s, **27.5 MB fetched** for a
+  1024 px tile with 256 px padding (18 MB uncompressed window; the images
+  are 256x256-tiled LZW GeoTIFFs), stats read from file, DEM/PC/F
+  byte-identical to master.
+- Not an issue in production: giving `--dem` as a URL while the mapprojected
+  images record a local DEM path trips "The DEM used for map projection is
+  different from the one provided currently"; the same DEM string in both
+  steps avoids it, or `--accept-provided-mapproj-dem` (stereo_tile forwards
+  unknown options to the stereo tools).
+
+Consequence: per-tile reads are windowed, so tiles can read their inputs
+directly from S3 and the shared state is 12 floats plus one tile-list
+line. EFS is not needed for the tile step.

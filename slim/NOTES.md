@@ -355,3 +355,50 @@ before.
 Closure of the per-tile binaries after 4.1: 263 libs, 713 MB (ASP's own
 libs 16.6 MB instead of 27.2). `libpcl_io` (and so all of VTK, 250 MB)
 is now held in by `libisis.so` alone; no ASP library needs PCL.
+
+### 4.4 USE_ISIS=OFF (first attempt failed for a local reason)
+
+`cmake -DUSE_ISIS=OFF` configures fine (`ISIS not found. Some features will
+be disabled.`, `ASP_HAVE_PKG_ISIS` undefined in the generated
+`asp_config.h`), but `Camera/BundleAdjustIO.cc` failed with `Cube.h: No
+such file` from the `#if ASP_HAVE_PKG_ISIS` block. Cause: VW and the first
+ASP build shared `/vol/install`, so `/vol/install/include/asp/asp_config.h`
+(installed by the ISIS-enabled build) shadowed the build tree's generated
+header through `VISIONWORKBENCH_INSTALL_DIR/include`. Not an ASP bug; the
+documented procedure uses one prefix for both and so would hit the same
+thing only when rebuilding with different options. Fixed locally by
+reinstalling VW to its own prefix `/vol/install-vw`.
+
+Qt note: no ASP source outside `GUI/`, `SfmView/`, `stereo_gui.cc` and
+`sfm_view.cc` includes Qt. `libAspCamera`/`libAspSessions` still carry
+`DT_NEEDED libQt6Core` after `--as-needed` because ISIS headers (QString
+in the API) are included by the ISIS-guarded code in those libraries.
+
+### 4.3 ASP_STEREO_ONLY CMake option (default OFF)
+
+New cache option `ASP_STEREO_ONLY` in the top-level `CMakeLists.txt`.
+When ON: no `find_package(Qt6 ...)` with its 17 components and no QWT
+(with `USE_ISIS` still ON, only `Qt6::Core`/`Core5Compat` are looked up,
+because ISIS headers use QString); `Qt6::Core`/QWT leave
+`ASP_3RD_PARTY_LIBS` unless ISIS needs Core; the nabo/geoid/pointmatcher/
+FastGlobalRegistration and MVE/rayint/texrecon lookups are skipped (same
+as `CORE_ASP_ONLY`); the `GUI`, `SfmView`, `SfS` and `PcAlign` libraries
+are not built; the tools `stereo_gui`, `sfm_view`, `sfs`,
+`undistort_image_texrecon`, `rig_calibrator`, `dem_geoid`, `pc_align`,
+`n_align` are not built. `Rig` and `OpenMVG` stay because `AspCamera`
+(jitter_solve rig constraints) needs them. Orthogonal to `USE_ISIS`.
+Configure with `-DASP_STEREO_ONLY=ON` passes; 51 tool targets instead of
+58, no GUI/SfmView/SfS/PcAlign directories in the build tree.
+
+### LD_DEBUG=bindings is not a lower bound either
+
+Same tile and mapproject under `LD_DEBUG=bindings` (1.9 GB of trace,
+300 processes). 387 libraries in the ASP tree appear as symbol providers,
+i.e. essentially the whole closure, with absurd counts (665k bindings
+"into" `libpcl_features`, 392k into `libisis`). Reason: the conda
+dependencies are linked with `-z now`, so every relocation in every loaded
+library is resolved at load time, including each library's own internal
+references. The trace therefore records what is linked, not what is
+called. The static `--as-needed` analysis (Phases 2 and 3) is the usable
+measurement; a true call-level lower bound would need `LD_BIND_NOT`-style
+instrumentation or perf tracing and is not needed for the sizing question.

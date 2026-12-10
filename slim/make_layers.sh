@@ -21,8 +21,10 @@ TREE=$OUT/asp
 rm -rf "$TREE" "$OUT"/layer*.zip "$OUT"/renames.txt; mkdir -p "$TREE/bin" "$TREE/lib" "$TREE/libexec" "$TREE/share" "$TREE/plugins"
 
 BINS="stereo_parse stereo_pprc stereo_corr stereo_rfne stereo_fltr stereo_tri point2dem mapproject_single dem_mosaic"
+GDAL_TOOLS="gdalinfo gdalbuildvrt gdal_translate"  # used by the mapproject python driver
 for b in $BINS; do cp "$PREFIX/bin/$b" "$TREE/bin/"; done
 cp "$PREFIX/bin/stereo_tile" "$PREFIX/bin/stereo_dist" "$PREFIX/bin/mapproject" "$TREE/bin/"
+for b in $GDAL_TOOLS; do cp "$DEPS/bin/$b" "$TREE/bin/"; done
 cp "$PREFIX"/libexec/asp_*.py "$TREE/libexec/"
 
 # Library closure, one copy per distinct real file, named by its SONAME.
@@ -85,11 +87,8 @@ if [ -s "$OUT/renames.txt" ]; then
   echo "rewrote NEEDED: $(tr '\n' ' ' < "$OUT/renames.txt")"
 fi
 echo "raw tree: $(du -sm "$TREE" | cut -f1) MiB"
-strip --strip-unneeded "$TREE"/lib/*.so* "$TREE"/bin/stereo_* "$TREE"/bin/point2dem "$TREE"/bin/mapproject_single 2>/dev/null || true
-for f in "$TREE"/bin/stereo_parse "$TREE"/bin/stereo_pprc "$TREE"/bin/stereo_corr "$TREE"/bin/stereo_rfne \
-         "$TREE"/bin/stereo_fltr "$TREE"/bin/stereo_tri "$TREE"/bin/point2dem "$TREE"/bin/mapproject_single; do
-  patchelf --set-rpath '$ORIGIN/../lib' "$f"
-done
+strip --strip-unneeded "$TREE"/lib/*.so* $(for b in $BINS $GDAL_TOOLS; do echo "$TREE/bin/$b"; done) 2>/dev/null || true
+for b in $BINS $GDAL_TOOLS; do patchelf --set-rpath '$ORIGIN/../lib' "$TREE/bin/$b"; done
 for f in "$TREE"/lib/*.so*; do patchelf --set-rpath '$ORIGIN' "$f" 2>/dev/null || true; done
 echo "stripped tree: $(du -sm "$TREE" | cut -f1) MiB"
 echo "highest glibc symbol version required: $(for f in "$TREE"/lib/*.so* "$TREE"/bin/*; do objdump -T "$f" 2>/dev/null | grep -oE 'GLIBC_2\.[0-9]+'; done | sort -t. -k2 -n -u | tail -1) (Amazon Linux 2023 has 2.34)"

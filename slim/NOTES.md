@@ -756,6 +756,13 @@ Per-tile outputs are the right comparison unit, and they match exactly.
     `shutil.which` (minimal images have no `which`). The `mapproject` and
     `stereo_dist` drivers need GNU `parallel` even for single-machine runs;
     a `--processes 1`/no-parallel path would help container use.
+13. `Core/FileUtils.cc` defines `isVsiPath`/`fileExists` for GDAL virtual
+    paths, but `separate_images_from_cameras` and `first_is_newer` used
+    `boost::filesystem` directly, so `/vsis3/` inputs were rejected and,
+    once accepted, made `stereo_pprc` recompute the image statistics over
+    the whole remote image instead of reading the cached stats file. Fixed
+    here in two one-line commits; **to be offered upstream** (user decision
+    2026-12-10).
 
 ### mapproject_single in the Lambda image
 

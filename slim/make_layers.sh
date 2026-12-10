@@ -66,7 +66,11 @@ done < "$OUT/missing.txt"
 
 cp -rL "$DEPS/share/gdal" "$TREE/share/gdal"
 cp -rL "$DEPS/share/proj" "$TREE/share/proj"
-[ -d "$DEPS/lib/csmplugins" ] && cp -rL "$DEPS/lib/csmplugins" "$TREE/plugins/usgscsm"
+# ASP opens exactly plugins/usgscsm/libusgscsm.so (CsmModel.cc); the conda
+# directory is a symlink chain to one file, so copy that one name only.
+if [ -e "$DEPS/lib/csmplugins/libusgscsm.so" ]; then
+  mkdir -p "$TREE/plugins/usgscsm" && cp -L "$DEPS/lib/csmplugins/libusgscsm.so" "$TREE/plugins/usgscsm/libusgscsm.so"
+fi
 cp -rL "$PREFIX/plugins/." "$TREE/plugins/" 2>/dev/null || true
 # IsisPreferences is only looked up by builds with ISIS.
 [ -e "$DEPS/IsisPreferences" ] && [ -e "$TREE/lib/libisis.so" ] && cp "$DEPS/IsisPreferences" "$TREE/"
@@ -87,7 +91,7 @@ if [ -s "$OUT/renames.txt" ]; then
   echo "rewrote NEEDED: $(tr '\n' ' ' < "$OUT/renames.txt")"
 fi
 echo "raw tree: $(du -sm "$TREE" | cut -f1) MiB"
-strip --strip-unneeded "$TREE"/lib/*.so* $(for b in $BINS $GDAL_TOOLS; do echo "$TREE/bin/$b"; done) 2>/dev/null || true
+strip --strip-unneeded "$TREE"/lib/*.so* "$TREE"/plugins/*/*.so* $(for b in $BINS $GDAL_TOOLS; do echo "$TREE/bin/$b"; done) 2>/dev/null || true
 # DT_RPATH (--force-rpath), not RUNPATH: Lambda exports LD_LIBRARY_PATH with
 # /lib64 ahead of /opt/lib, and LD_LIBRARY_PATH overrides RUNPATH but not
 # RPATH. Without this the image's libjson-c, libpcre2 and libstdc++ would

@@ -725,14 +725,16 @@ prepended) would be the minimal fallback.
 | container peak memory (cgroup `memory.peak`) | 1,539 MiB |
 | `run-DEM.tif`, `run-PC.tif`, `run-F.tif` | byte-identical to the master build's tile |
 
-The `mapproject` Python driver failed there on its first run: ASP's
-`asp_system_utils.checkIfToolExists` shells out to `which`, absent in the
-Lambda image. Replaced by `shutil.which` (commit "Find tools with
-shutil.which instead of the which command"). The driver also runs
-`gdalinfo`, `gdalbuildvrt` and `gdal_translate`; these three (590 KB
-together, they only link `libgdal`) are now shipped in `bin/`. A function
-can also call `mapproject_single --t_projwin ...` directly, which is what
-`stereo_dist` does internally and needs none of them.
+The `mapproject` Python driver cannot run in the Lambda image: it shells
+out to `which` (fixed: `shutil.which`, commit "Find tools with shutil.which
+instead of the which command"), runs `gdalinfo`/`gdalbuildvrt`/
+`gdal_translate` (now shipped, 590 KB), and drives its tiles through GNU
+`parallel`, a Perl program the image does not have. A Lambda function
+therefore calls `mapproject_single --t_projwin ...` directly, which is what
+`stereo_dist` does internally; `stereo_tile` needs none of this. Final
+layer set with the GDAL tools and `dem_mosaic`: 223.3 MiB unzipped
+(layer1 21.5 / 5.2 MiB zipped, layer2 201.8 / 75.3 MiB zipped). Second
+tile run in the image: 68.3 s wall, 1,523 MiB peak, outputs identical.
 
 ### dem_mosaic is not run-to-run reproducible
 
@@ -746,3 +748,11 @@ blending is not deterministic between runs (thread scheduling in the
 weighted blend, most likely); this is independent of the slim build.
 Per-tile outputs are the right comparison unit, and they match exactly.
 (Added as upstream question 11.)
+
+11. `dem_mosaic` output differs between runs on identical inputs (max 12 m
+    at tile seams for a 2 km mosaic here, mean 0.015 m); the weighted
+    blend appears to depend on thread scheduling. Expected?
+12. `asp_system_utils.checkIfToolExists` ran `which`; replaced with
+    `shutil.which` (minimal images have no `which`). The `mapproject` and
+    `stereo_dist` drivers need GNU `parallel` even for single-machine runs;
+    a `--processes 1`/no-parallel path would help container use.

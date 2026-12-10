@@ -464,3 +464,46 @@ edge pixels, mean 1 mm). Master differs from 3.7.0 by up to 26 m in
 places: a code-version difference, present identically in every master
 variant, so the Phase 4 variants are compared against B. The PCL-free
 build produces a byte-identical DEM mosaic to master.
+
+## Per-step profile of one tile (stock 3.7.0, idle machine)
+
+`stereo_tile --tile-index 5` (interior tile 1024 x 1024 px with 256 px
+collar = 1536 x 1536 processed), `--threads 8`, asp_mgm, each step run on
+its own with `/usr/bin/time`, nothing else running:
+
+| step | wall | user CPU | peak RSS |
+|---|---|---|---|
+| pprc | 7.4 s | 12.9 s | 457 MB |
+| corr (MGM) | 34.9 s | 82.1 s | 1,341 MB |
+| blend | 2.6 s | 2.5 s | 220 MB |
+| rfne | 3.7 s | 3.7 s | 337 MB |
+| fltr | 6.6 s | 11.6 s | 417 MB |
+| tri | 7.4 s | 15.6 s | 414 MB |
+| cleanup | 1.9 s | 2.1 s | 220 MB |
+| dem (point2dem) | 5.7 s | 9.4 s | 593 MB |
+| total per tile | 70 s | 140 s | 1.34 GB peak |
+| mapproject (full strip -> 4096 px window, 8 threads) | 18.0 s | 56.8 s | 662 MB |
+
+Each step is a separate process that reloads the full library closure;
+Python start plus loading 390 shared libraries costs about 1 s per step
+(the failed first attempt measured exactly that: 1.0 to 1.2 s and 197 MB
+for an immediate exit). Correlation is 50% of the tile time and sets the
+memory requirement: a 1.4 GB peak at 8 threads for a 1536 px tile, so a
+Lambda with 2 to 3 GB would do; 10 GB is far more than needed for this
+tile size.
+
+### Runtime layout the binaries expect (Core/EnvUtils.cc)
+
+At start every tool computes `base_dir`: with ISIS, the directory holding
+`IsisPreferences` (exe/.., then compile-time `ASP_DEPS_DIR`, then env
+`ASP_DEPS_DIR`); without ISIS, exe/.. unless it has neither `plugins/` nor
+`lib/qt6/plugins`, in which case the compile-time `ASP_DEPS_DIR`. It then
+*overrides* `GDAL_DATA`, `GDAL_DRIVER_PATH`, `PROJ_LIB` and
+`QT_PLUGIN_PATH` to `base_dir/share/gdal`, `base_dir/lib`, `base_dir/share/
+proj`, and aborts if `share/gdal` or `share/proj` is missing. A plain
+`make install` without ISIS therefore fails at once ("Cannot find GDAL data
+in <prefix>/share/gdal") because `plugins/` (ASP's correlation plugins) is
+installed but `share/gdal` is not; the release tarball copies them in.
+Consequence for Lambda: the layer must be one tree with `bin/`, `lib/`,
+`plugins/`, `share/gdal`, `share/proj` (and `IsisPreferences` if ISIS is
+kept); environment variables alone cannot redirect the data lookup.

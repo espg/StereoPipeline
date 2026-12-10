@@ -402,3 +402,65 @@ references. The trace therefore records what is linked, not what is
 called. The static `--as-needed` analysis (Phases 2 and 3) is the usable
 measurement; a true call-level lower bound would need `LD_BIND_NOT`-style
 instrumentation or perf tracing and is not needed for the sizing question.
+
+## Phase 5 prep: the Lambda base image
+
+`public.ecr.aws/lambda/provided:al2023-arm64`: aarch64, Amazon Linux 2023,
+glibc 2.34, 4 KB pages, 89 RPMs, 204 files in `/usr/lib64`. Present:
+`libstdc++.so.6.0.33` (GCC 14.2), `libgcc_s`, `libz`, `libtinfo`,
+`libselinux`, `libpcre2-8`, `libacl`, `libxml2`. Absent: Python, Perl,
+`libX11`, `libXau`, `libICE`, `libSM`, `libcrypt`, `libgomp`. So:
+
+- No `parallel` (Perl) and no Python: `stereo_dist` cannot run as-is in the
+  function; `stereo_tile` needs a Python. Either ship the conda Python
+  (`libpython3.13` 33.5 MB + stdlib) or run the function on the
+  `python3.12`/`python3.13` managed runtime and call the ASP scripts with
+  the runtime's interpreter. `stereo_tile` and the `asp_*_utils.py` modules it imports use only the
+  standard library (`numpy` appears only in `asp_rig_utils.py`, which
+  `stereo_tile` does not import; `psutil` only in a timeout path that is
+  not used), so the managed runtime works.
+- The conda toolchain's `libstdc++` (GCC 14.3) is newer than AL2023's
+  (14.2.1); ship `libstdc++.so.6` and `libgcc_s.so.1` from the conda tree
+  in a layer and put the layer's `lib` first on `LD_LIBRARY_PATH`.
+
+### 4.4 USE_ISIS=OFF: two real build breaks in master, fixed
+(commit "Guard the remaining ISIS uses so USE_ISIS=OFF builds")
+
+- `Tools/bundle_adjust.cc` and `Tools/jitter_solve.cc` call
+  `asp::loadIsisCnet`, `saveIsisCnet`, `saveUpdatedIsisCnet` (defined in
+  `libAspIsisIO`, not built without ISIS) unconditionally: link error.
+  Now inside `#if ASP_HAVE_PKG_ISIS`, with a `vw_throw` telling the user
+  the build has no ISIS when `--isis-cnet` or `--output-cnet-type
+  isis-cnet` is requested.
+- `Tools/cam_gen.cc` declares an `IsisCameraModel const*` outside the
+  guard that defines the type: compile error. Restructured so the whole
+  ISIS-frame branch is guarded.
+
+After the fix `make` completes with `-DUSE_ISIS=OFF`.
+
+### CORE_ASP_ONLY's source filter never matched
+
+`list(FILTER ASP_RIG_SRC_FILES EXCLUDE REGEX "texture")` is case-sensitive
+and the file is `TextureProcessing.cc`, so `CORE_ASP_ONLY` (and the first
+`ASP_STEREO_ONLY` build) still compiled it and failed on
+`mve/mesh_io_ply.h`. `RigOptimizer.cc` includes `TextureProcessing.h` and
+is used only by `rig_calibrator`. Filter changed to
+`"TextureProcessing|RigOptimizer"`.
+
+## DEM comparisons (run_test.sh: mapproject both images + stereo_dist, 16 tiles)
+
+Reference A = stock 3.7.0 tarball run (`run1/dist_ref`). Reference B =
+unmodified master source build (`run_master`). `geodiff --absolute`.
+
+| tree | vs | max abs diff | mean abs diff | valid % | stereo_dist wall (contended) |
+|---|---|---|---|---|---|
+| pruned stock (Phase 2) | A | 0.98 m | 0.0014 m | 98.75 | 593 s, 2 procs |
+| master source build (Phase 3) | A | 26.1 m | 0.113 m | 98.50 | 508 s, 2 procs |
+| no-PCL build (4.1) | A | 26.1 m | 0.113 m | 98.50 | 495 s, 2 procs |
+| no-PCL build (4.1) | B | 0 | 0 | | `cmp`: byte-identical |
+
+Pruning the stock binaries passes (the sub-metre maximum is a handful of
+edge pixels, mean 1 mm). Master differs from 3.7.0 by up to 26 m in
+places: a code-version difference, present identically in every master
+variant, so the Phase 4 variants are compared against B. The PCL-free
+build produces a byte-identical DEM mosaic to master.

@@ -685,3 +685,28 @@ stereo-only + no ISIS + no PCL + ICU stand-in + `dem_mosaic`:
 
 Highest glibc version required anywhere in the tree: GLIBC_2.34. No
 symlinks, RPATH `$ORIGIN/../lib`; nothing from the build image.
+
+## Summary table (per-tile closure of the 8 stereo binaries + mapproject_single)
+
+| step | libs | raw MB (decimal) | stripped + data, MiB | notes |
+|---|---|---|---|---|
+| stock 3.7.0 release | 346 | 962 | (whole tarball 1.4 GB) | needs GLIBC_2.38; libX11 missing |
+| pruned stock binaries (`patchelf`, Phase 2) | 268 | 722 | 520 (libs only) | DEM identical to stock (max 0.98 m edge px) |
+| master source build with conda env (`--as-needed`, Phase 3) | 270 | 723 | | same closure as pruning |
+| no PCL (4.1) | 263 | 713 | | DEM byte-identical to master |
+| stereo-only (4.3) | 270 | 722 | | closure unchanged; build 3 min, install 63 MB |
+| no ISIS (4.4) | 162 | 362 | 252 (first assembly) | DEM byte-identical to master; VTK, PCL, Qt, ISIS, X11 gone |
+| stereo-only + no ISIS | 125 | 349 | 252.8 | mve/texrecon gone |
+| + ICU data stand-in | 125 | 318 | **221 to 223** | 16 tile DEMs byte-identical to master |
+| + rebuilt on glibc 2.34 sysroot | 125 | | **223.1** | runs on Amazon Linux 2023 |
+
+What is left (stripped MiB, of 203 in `lib/`): GDAL stack 58, Ceres +
+SuiteSparse + OpenBLAS 33, ASP + VW 20, codecs via OpenCV imgcodecs 16,
+OpenCV 15, PDAL 12, crypto/curl/krb5 11, ICU without data 7, Python (via
+ALE/usgscsm) 6, boost 1.
+
+Not done: the "fetch part of the tree from S3 at cold start" design was
+not needed; the result fits. If the ICU stand-in were rejected, the real
+`libicudata` (33 MiB) alone would push the total to 253 MiB, and fetching
+only that one file into `/tmp` at cold start (with `LD_LIBRARY_PATH`
+prepended) would be the minimal fallback.

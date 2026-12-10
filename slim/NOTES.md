@@ -799,3 +799,113 @@ unzipped in total. In `public.ecr.aws/lambda/python:3.13-arm64`,
 
 **Phase 5 check: pass.** 223 MiB of 250 MiB, 2 of 5 layers, a tile runs
 in the Lambda base image with the managed Python runtime.
+
+## Follow-up: real ICU data, usgscsm dedup, netlib BLAS/LAPACK
+
+Request: keep the genuine ICU data (other providers' metadata may declare
+table-driven encodings such as windows-1252, which the empty stand-in
+cannot convert), leave `share/gdal` complete (NITF may be needed), and
+find the room elsewhere.
+
+### Breakdown of the 223.3 MiB stand-in tree (331 files)
+
+| family | MiB | note |
+|---|---|---|
+| Ceres + SuiteSparse + OpenBLAS + gfortran | 32.8 | OpenBLAS alone 23.0 |
+| GDAL core | 30.4 | |
+| image codecs + compression | 26.3 | 20.1 via OpenCV imgcodecs (aom, SVT-AV1, rav1e, dav1d, avif, OpenEXR, JasPer, OpenJPH); JPEG-XL also via GDAL |
+| GDAL vector/geo helpers | 21.6 | spatialite 7.6, GEOS 3.6, PROJ 4.4, libkml, rttopo, freexl, sqlite, expat, json-c |
+| ASP libraries | 16.0 | Core 7.7, Camera 5.2, Sessions 1.4, Rig 1.3 |
+| OpenCV | 15.8 | |
+| PDAL + libarchive | 12.6 | |
+| TLS / curl / Kerberos | 10.7 | |
+| share/proj | 9.4 | proj.db 9.2 |
+| VisionWorkbench | 9.0 | |
+| ICU code libs + stand-in | 6.6 | |
+| XML (xerces-c, libxml2, iconv) | 6.5 | |
+| libpython 3.13 | 5.9 | only via ALE (usgscsm) |
+| ASP binaries | 5.1 | |
+| plugins/usgscsm | 4.1 | three unstripped copies of one file |
+| runtime (libstdc++, libomp, tbb) | 3.8 | |
+| share/gdal | 2.8 | 161 files |
+| CSM / usgscsm / ALE | 1.7 | |
+| other | 2.1 | |
+
+No tests, headers, docs or static libraries are in the tree.
+
+Dependency chains that matter (`closure.py --who`): `libopencv_imgcodecs`
+is needed only by `libAspRig`, which `libAspCamera` links for
+`RigConfig.h`/`TransformUtils.h`; the codec stack hangs off that one edge.
+`libpdalcpp` is needed by `libAspCore` and `point2dem`. `libpython` is
+needed only by `libale`. `libopenblas` is needed by VwMath, VwFileIO,
+opencv_core, ceres, cholmod, spqr; VwFileIO's reference is
+`openblas_set_num_threads`, opencv_core's are `cblas_[sdcz]gemm`.
+
+### usgscsm dedup
+
+`CsmModel::find_csm_plugins` opens exactly `plugins/usgscsm/libusgscsm.so`
+by name. The conda `lib/csmplugins/` is a symlink chain to one file, and
+`cp -rL` had turned it into three full unstripped copies (3 x 1.36 MiB).
+`make_layers.sh` now copies that one name and strips it: 1.19 MiB. No
+runtime effect.
+
+### Real ICU data
+
+`libicudata.so.78` is 31.6 MiB. Tree with real ICU data and the dedup,
+from the glibc 2.34 builds: **252.0 MiB, does not fit** (2 MiB over).
+
+### OpenBLAS -> netlib reference BLAS/LAPACK
+
+conda-forge `libblas/libcblas/liblapack 3.9.0 build 16, netlib`,
+linux-aarch64: 0.33 + 0.13 + 5.95 = 6.4 MiB, GLIBC_2.17, need
+`libgfortran.so.5` (already in the tree). OpenBLAS: 23.0 MiB.
+
+VisionWorkbench `FileIO/FileUtils.cc`: `init_blas()` calls
+`openblas_set_num_threads(1)` ("Must use just one thread in BLAS in each
+thread of our software") and is called from `create_out_dir`, i.e. by every
+tool at startup. So ASP already runs BLAS single-threaded by design; it
+parallelises over tiles itself. Nothing is lost by a single-threaded BLAS.
+
+The call is a hard `extern "C"` reference, so with `BIND_NOW` every tool
+needs the symbol at load time. `slim/openblas_shim.c` is a 67 KB
+`libopenblas.so.0` that defines `openblas_set_num_threads` (no-op) and
+`openblas_get_num_threads`, and declares the three netlib libraries as
+its own NEEDED (`-Wl,--no-as-needed`). Consumers keep their NEEDED
+`libopenblas.so.0`; the BLAS/LAPACK symbols resolve from the netlib
+libraries through the global scope. `make_layers.sh NETLIB_DIR=...`
+builds it. `ldd -r` on every binary: 0 unresolved.
+
+Tree with real ICU data, dedup and netlib: **235.2 MiB, fits** (2 layers:
+18.6 + 216.6 MiB; zipped 4.3 + 82.5 MB; 128 lib entries).
+
+### Benchmark: OpenBLAS (A) vs netlib (B), `slim/bench_tile.sh`
+
+Work container, 6 threads, tile 10, alternating A B A B A B, same inputs
+as the Lambda test; `/usr/bin/time` wall seconds and peak RSS (KB).
+
+| run | A mapproject | B mapproject | A tile | B tile |
+|---|---|---|---|---|
+| 1 | 7.35 s, 569,412 | 7.35 s, 564,740 | 65.65 s, 1,230,428 | 65.82 s, 1,227,136 |
+| 2 | 7.63 s, 569,084 | 7.55 s, 564,664 | 66.53 s, 1,228,316 | 69.31 s, 1,227,080 |
+| 3 | 7.48 s, 567,652 | 7.43 s, 568,312 | 65.75 s, 1,231,392 | 65.03 s, 1,230,564 |
+| mean | 7.49 s | 7.44 s | 65.98 s | 66.72 s |
+
+The difference is inside run-to-run noise (B's run 2 is the one outlier,
+A and B each span about 1 s otherwise). Memory equal. Outputs: A and B
+`run-DEM.tif`, `run-PC.tif`, `run-F.tif` byte-identical to the master
+build's tile; A and B mapproject outputs byte-identical to each other.
+So on this path LAPACK is used only for small dense problems and the two
+implementations agree to the bit.
+
+### Lambda image check of the final tree (real ICU data, netlib, dedup)
+
+`public.ecr.aws/lambda/python:3.13-arm64`, `--memory 10g --cpus 6`,
+`lambda_test.sh`: 236 MiB unzipped under /opt, 0 unresolved libraries;
+`mapproject_single` 8.0 s; `stereo_tile 10` 65.4 s with DEM, PC and F
+byte-identical to the master build; container peak 1,813 MiB.
+
+Final zips (`~/ignore/asp-slim/layers`, the stand-in zips moved to
+`layers-icustub`): `layer1.zip` 4549371 bytes (sha256 557e2637...), `layer2.zip`
+86486918 bytes (sha256 fcee7ab9...); **235.2 MiB unzipped, 2 of 5 layers.**
+Not done, by request: `share/gdal` prune (NITF may be needed). Open
+option: the AspRig split (about 18 MiB more).

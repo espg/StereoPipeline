@@ -710,3 +710,39 @@ not needed; the result fits. If the ICU stand-in were rejected, the real
 `libicudata` (33 MiB) alone would push the total to 253 MiB, and fetching
 only that one file into `/tmp` at cold start (with `LD_LIBRARY_PATH`
 prepended) would be the minimal fallback.
+
+## Phase 5 result: one tile in the Lambda base image
+
+`slim/lambda_test.sh` in `public.ecr.aws/lambda/python:3.13-arm64`
+(Amazon Linux 2023, glibc 2.34, Python 3.13.18, no `time`, `cmp` or
+`which`), `--memory 10g --cpus 6`, the two final zips unzipped under
+`/opt`, the image's own `python3` running `/opt/bin/stereo_tile`:
+
+| | result |
+|---|---|
+| unresolved libraries in `/opt/bin/*` | 0 |
+| `stereo_tile --tile-index 10` (2048_2048 interior tile), 6 threads, all steps incl. point2dem | 70.7 s wall |
+| container peak memory (cgroup `memory.peak`) | 1,539 MiB |
+| `run-DEM.tif`, `run-PC.tif`, `run-F.tif` | byte-identical to the master build's tile |
+
+The `mapproject` Python driver failed there on its first run: ASP's
+`asp_system_utils.checkIfToolExists` shells out to `which`, absent in the
+Lambda image. Replaced by `shutil.which` (commit "Find tools with
+shutil.which instead of the which command"). The driver also runs
+`gdalinfo`, `gdalbuildvrt` and `gdal_translate`; these three (590 KB
+together, they only link `libgdal`) are now shipped in `bin/`. A function
+can also call `mapproject_single --t_projwin ...` directly, which is what
+`stereo_dist` does internally and needs none of them.
+
+### dem_mosaic is not run-to-run reproducible
+
+The final mosaic from the assembled tree differed from the master run's
+mosaic (max 4.9 m, mean 0.002 m) although all 16 tile DEMs are
+byte-identical. Re-running only the mosaic step (`stereo_dist
+--entry-point 8`) on master's own tiles with master's own `dem_mosaic`
+gave a mosaic differing from master's first one by up to 12.4 m (mean
+0.015 m) and from the slim one by the same amount. So `dem_mosaic`'s
+blending is not deterministic between runs (thread scheduling in the
+weighted blend, most likely); this is independent of the slim build.
+Per-tile outputs are the right comparison unit, and they match exactly.
+(Added as upstream question 11.)

@@ -29,3 +29,248 @@ Probe (`podman run --rm --platform linux/arm64 ubuntu:24.04 ...`):
 
 Missing in stock ubuntu image: patchelf, readelf, strip, zip. Added in
 `Containerfile` (binutils, patchelf, zip, awscli, time).
+
+Helper: `~/ignore/asp-slim/asp.sh 'cmd'` runs `cmd` in the work image with
+the stock ASP `bin/` on PATH, `/work` = `~/ignore/asp-slim`, `/src` = repo.
+
+## Phase 1: baseline with the stock build
+
+### Stock tarball
+
+`StereoPipeline-3.7.0-2026-06-08-aarch64-Linux.tar.bz2`, 423 MB. Unpacked
+into `/work/stock`. `tar` reported 10 "Cannot open" errors, all in
+`share/terminfo`: case-insensitive APFS host filesystem collides on names
+like `tek4027`/`TEK4027`. Harmless.
+
+| dir | size (du -sk) |
+|---|---|
+| lib | 1,260,520 KB (1106 entries) |
+| libexec | 44,508 KB (148 entries) |
+| bin | 46,236 KB |
+| share | 66,656 KB |
+| plugins | 4,176 KB |
+| total | 1.4 GB |
+
+`bin/stereo_corr --version` fails on a bare Ubuntu image:
+`libX11.so.6: cannot open shared object file`. `ldd` over all of `lib/*.so*`
+and the per-tile `libexec` binaries shows exactly four unresolved libraries:
+`libX11.so.6` (536 libs), `libXau.so.6` (305), `libICE.so.6` (3),
+`libSM.so.6` (3). Adding `libx11-6 libxau6 libice6 libsm6` to the image
+fixes it; `--version` prints `3.7.0, Build ID 4d34ce3`. The Lambda base
+image will also lack these; they must ship in a layer.
+
+### Test data
+
+SpaceNet Atlanta, anonymous S3 access works (`--no-sign-request`). The
+P001 PAN strips are 1.7 and 1.8 GiB; the P003 strips of the same two
+catalogue IDs are 724 and 876 MiB and overlap each other over a 5 km
+latitude band, so P003 was used:
+
+- left: `1030010002B7D800/058332889010_01_P003_PAN/09DEC22163602-P1BS-058332889010_01_P003.{TIF,XML}`
+  35180 x 10784, off-nadir 14.2 deg
+- right: `1030010003CAF100/058332854010_01_P003_PAN/09DEC22163642-P1BS-058332854010_01_P003.{TIF,XML}`
+  35180 x 13044, off-nadir 10.6 deg
+- Both strips are from the same pass, 40 s apart, so the convergence angle
+  is small (a few degrees). Fine for a size/time experiment, poor for DEM
+  quality.
+- Images are stripped TIFs (Block=35180x14), UInt16.
+- DEM: Copernicus GLO-30 `Copernicus_DSM_COG_10_N33_00_W085_00_DEM.tif`
+  (43 MB) from `s3://copernicus-dem-30m`, converted to ellipsoid heights:
+  `dem_geoid --geoid EGM2008 --reverse-adjustment` -> `cop30-adj.tif`
+  (3.9 s wall, 991 MB peak RSS).
+
+Crop window: UTM 16N (EPSG:32616), 0.5 m, `--t_projwin 740250 3719252
+742298 3721300` -> 4096 x 4096 px, centred on lon -84.40 lat 33.595.
+
+### mapproject (stock, 8 threads, full strip -> 4096x4096 window)
+
+```
+mapproject --threads 8 --t_srs EPSG:32616 --tr 0.5 \
+  --t_projwin 740250 3719252 742298 3721300 cop30-adj.tif \
+  ../data/left_P003.TIF ../data/left_P003.XML left_map.tif
+```
+
+| image | wall | peak RSS |
+|---|---|---|
+| left | 14.5 s | 658 MB |
+| right | 14.0 s | 682 MB |
+
+Both outputs 100% valid pixels.
+
+### stereo_dist
+
+First attempt failed at once: `--point2dem-options` must include `--tr`.
+Rerun with `--point2dem-options "--tr 1.0"`.
+
+Second attempt: 16 tiles of 1024 px launched (4 processes), 5:22 wall, but
+every tile failed in `stereo_corr`:
+
+```
+ERROR: Error: SGM processing is not permitted with a tile size smaller than the image!
+Value of --corr-tile-size is 1024 but image size is Vector2(1280,1280).
+```
+
+`stereo_tile` passes `--sgm-collar-size <padding>` but never raises
+`--corr-tile-size`, while `parallel_stereo` sets `--corr-tile-size` to the
+padded tile size for SGM/MGM (`src/asp/Tools/parallel_stereo`, `tile_run`).
+Same code in master (`src/asp/Tools/stereo_tile` line ~238). This is an
+upstream bug in `stereo_dist` with `--stereo-algorithm asp_mgm`; see the
+questions list. Workaround used here: pass `--corr-tile-size 1536`
+(1024 + 2 x 256) to `stereo_dist`.
+
+## Phase 3 prep (done early, while Phase 1 ran)
+
+- BinaryBuilder release `asp_deps_linux_arm_v1` (2026-06-07) has
+  `asp_deps_p1.tar.gz` (1.73 GB) and `python_isis10.tar.gz` (197 MB). No
+  p2 part. The linux x86 set is `asp_deps_linux_v2` (2026-10-22), so the arm
+  deps may be older than what master expects; check at configure time.
+- Unpacked under `/work/deps/{asp_deps,python_isis10}`; asp_deps is 6.2 GB.
+  `asp_deps/bin/conda-unpack` has a `#!/usr/bin/env python` shebang but the
+  env has no `python`; run it with `python_isis10/bin/python`.
+- The tarball was repacked on a Mac (libarchive `com.apple.provenance`
+  xattr headers, 117k harmless tar warnings).
+- Compilers: conda-forge gcc 14.3.0 (`aarch64-conda-linux-gnu-gcc`),
+  cmake 3.27.9. Libs present: PCL 1.15.1, VTK 9.6, Qt 6.10.2, OpenCV 4.12,
+  ISIS 10.
+- VisionWorkbench cloned to `/work/src/visionworkbench` (master, 48c2ec42).
+  Fork master == upstream HEAD (0035c7e7b).
+- Master already has `CORE_ASP_ONLY` (commit 0f51a2c12, 2025-09-02): drops
+  ISIS, OpenEXR, nabo, geoid, pointmatcher, FGR, MVE, texrecon, and the
+  tools that need them. It does not touch PCL, Qt or the GUI. PCL is in
+  `ASP_3RD_PARTY_LIBS`, which every ASP library links, so PCL (and through it
+  VTK) is a dependency of `libAspCore` itself, not just of `AspPclIO`.
+- Linker flags live in `CMakeLists.txt` (`CMAKE_EXE_LINKER_FLAGS`) and
+  `src/vw/CMakeLists.txt` (gold, `--disable-new-dtags`); no `--as-needed`.
+
+### Host bind mount cannot hold the dependency tree
+
+Extracting `asp_deps_p1.tar.gz` onto the bind-mounted host directory
+(virtiofs from the podman machine) left 1,166 entries as empty mode-000
+files, including `sysroot/usr/lib`, `sysroot/usr/lib64` and the binutils
+in `aarch64-conda-linux-gnu/bin`. `tar` reports "Cannot open: Permission
+denied" for each; these are the hard-link and some symlink entries of the
+conda-pack archive. Result: the compiler cannot find `libc_nonshared.a` and
+cmake's compiler test fails.
+
+Fix: dependencies, sources, build trees and the install prefix live in a
+podman named volume `asp-slim-vol` (native ext4 in the VM), mounted at
+`/vol`. Data, tarballs, run outputs, logs and notes stay on the host under
+`~/ignore/asp-slim` (`/work`). The stock release tree on the bind mount has
+1,074 such placeholders too (`find -perm 000`), but they are 1,036 terminfo
+entries, 36 ncurses headers, `lib/terminfo` and
+`share/python_compiler_compat/ld`: no shared library, binary or script.
+The Phase 1 numbers stand.
+
+The conda `activate.d` scripts set `CC`/`CXX` to
+`aarch64-conda-linux-gnu-cc`/`-c++` and export `LDFLAGS` that already
+contain `-Wl,--as-needed`. Neither VW nor ASP honours `LDFLAGS`: both set
+`CMAKE_EXE_LINKER_FLAGS` explicitly, which is why the stock build links
+everything.
+
+### stereo_dist baseline (stock, with the workaround)
+
+```
+stereo_dist --verbose --tile-size 1024 --tile-padding 256 --processes 4 \
+  --threads-multiprocess 2 --threads-singleprocess 8 \
+  --stereo-algorithm asp_mgm --corr-tile-size 1536 \
+  --point2dem-options "--tr 1.0" --dem cop30-adj.tif \
+  left_map.tif right_map.tif ../data/left_P003.XML ../data/right_P003.XML dist/run
+```
+
+- 16 tiles, all produced `run-DEM.tif`; mosaic `dist/run-DEM.tif` is
+  2045 x 2039 px at 1 m, 98.75% valid, heights 112 to 284 m (ellipsoid),
+  mean 231.6 m, stddev 24.5 m. Small convergence angle, so the heights are
+  noisy; good enough as a regression reference.
+- Wall 9:22, peak RSS 1.26 GB (largest single process). This wall time is
+  contended: the VisionWorkbench and ASP builds were compiling on the same
+  8 cores at the time. The clean per-step profile is taken separately below.
+- Reference copy kept at `/work/run1/dist_ref` (1.8 GB with intermediates).
+
+### What the loader actually loads (LD_DEBUG=libs)
+
+One tile (`stereo_tile --tile-index 5`, all steps) plus one `mapproject`,
+run with `LD_DEBUG=libs LD_DEBUG_OUTPUT=...`, one file per process
+(306 processes, mostly the Python driver's children). Libraries for which
+the loader reports `calling init:`
+
+| set | libraries |
+|---|---|
+| tile (pprc .. point2dem) | 381 |
+| mapproject | 401 |
+| union | 409 |
+
+Of these, 390 are in the ASP `lib/` and sum to 965 MB, i.e. the whole
+static closure. Nothing is lazy: every library in the closure is a direct
+`DT_NEEDED` of `libAspCore`/`libAspSessions`/`libAspCamera`, so the loader
+maps and initializes all of them in every process. `LD_DEBUG=libs` is
+therefore not a lower bound here; `LD_DEBUG=bindings` (which libraries
+actually supply symbols) is the useful measurement, see below.
+
+System libraries used outside the ASP tree: libc family, `libX11.so.6`,
+`libXau.so.6`, `libtinfo`, `libselinux`, `libpcre2-8`, `libacl`,
+`libcrypt`, plus Perl modules (GNU `parallel` is a Perl script, used by
+`stereo_dist`; `stereo_tile` itself does not need it).
+
+## Phase 3: source build of master (unmodified)
+
+Built in the volume with the conda compilers (gcc 14.3.0), VW master
+48c2ec42 then ASP master (fork `slim-build` = upstream 0035c7e7b, reports
+itself as 3.8.0-alpha).
+
+| step | wall | peak RSS |
+|---|---|---|
+| VW `make -j6` | 2:24 | 0.9 GB |
+| ASP `make -j6` | 6:09 | 1.7 GB |
+
+Install: 96 tools in `bin/` (Python drivers are plain `#!/usr/bin/env
+python` scripts, no `libexec` wrapper), 12 `libAsp*.so`, 11 `libVw*.so`,
+90 MB. Binaries need `ISISROOT=/vol/deps/asp_deps` (for
+`IsisPreferences`) even to print `--version`, and `CSM_PLUGIN_PATH`.
+RPATH points at `/vol/deps/asp_deps/lib` and `$ORIGIN/../lib`.
+
+### The conda environment already links with --as-needed
+
+The conda `activate.d` scripts export
+`LDFLAGS="-Wl,-O2 -Wl,--sort-common -Wl,--as-needed -Wl,-z,relro -Wl,-z,now ..."`.
+CMake seeds `CMAKE_{EXE,SHARED,MODULE}_LINKER_FLAGS` from `LDFLAGS`, and
+both VW and ASP *append* to `CMAKE_EXE_LINKER_FLAGS` rather than replace
+it, so every link line in this build carries `--as-needed` (verified in
+`CMakeCache.txt` and `link.txt`). The 3.7.0 release does not: its
+`libAspCore.so` has ~340 `DT_NEEDED` entries against 24 here. So the plan's
+Phase 3 step 4 is what the documented build procedure already produces when
+the conda env is activated; the release builder evidently does not activate
+it.
+
+### Static closure of the per-tile binaries, source build
+
+`closure.py --libdir install/lib --libdir asp_deps/lib`:
+
+| binary | libs | MB |
+|---|---|---|
+| stereo_parse/pprc/corr/rfne/fltr/tri, mapproject_single | 270 | 722.6 |
+| point2dem | 89 | 244.0 |
+| union (incl. usgscsm plugin dir) | 272 | 724.3 |
+
+By family (stereo_corr): VTK 249.8, ceres+sparse+BLAS 97.5, other 80.6,
+GDAL stack 74.0, codecs 53.3, ISIS 43.2, Qt 42.3, ICU 41.4, Python 33.5,
+ASP+VW 27.2, OpenCV 18.5, PDAL 13.7, crypto 12.8, X11 7.4, PCL 3.3,
+Boost 1.8, TBB 0.6.
+
+Who holds what in (direct `DT_NEEDED` edges):
+
+- `libpcl_io` (-> all 34 VTK libs, 250 MB): `libAspRig.so` and `libisis.so`.
+- `libQt6Core`: `libAspCamera`, `libAspIsisIO`, `libAspSessions`, `libisis`.
+- `libQt6Gui` (-> Qt widgets/OpenGL/DBus, X11): `libisis.so` and `libqwt`.
+- `libisis.so`: only `libAspIsisIO.so`.
+- `libpython3.13`: only `libale.so.0` (ISIS's ALE).
+- `libicuuc` (41 MB): Qt6Core, boost_regex, boost_iostreams, sqlite3,
+  xerces-c, libxml2. Xerces (DG camera XML) keeps ICU regardless.
+- `libopencv_core`: AspCore, AspCamera, AspRig, VW Image/InterestPoint/
+  Stereo, libisis. Only 7 OpenCV libs remain (18.5 MB).
+- `libavcodec`: no longer in the closure at all (was 72 MB of codecs via
+  opencv_videoio in the release).
+- `libtbb`: VTK, embree (ISIS), texture_reconstruction.
+
+So after `--as-needed`, ISIS is the single largest lever: `USE_ISIS=OFF`
+removes libisis (43 MB), ALE+Python (34 MB), embree, and its hold on
+`libpcl_io`/VTK and `libQt6Gui`. VTK then hangs only on `libAspRig`.

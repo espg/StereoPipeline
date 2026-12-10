@@ -18,7 +18,7 @@ set -eu
 PREFIX=$1; VWLIB=$2; DEPS=$3; OUT=$4; MAX_LAYERS=${5:-5}
 HERE=$(cd "$(dirname "$0")" && pwd)
 TREE=$OUT/asp
-rm -rf "$TREE" "$OUT"/layer*.zip; mkdir -p "$TREE/bin" "$TREE/lib" "$TREE/libexec" "$TREE/share" "$TREE/plugins"
+rm -rf "$TREE" "$OUT"/layer*.zip "$OUT"/renames.txt; mkdir -p "$TREE/bin" "$TREE/lib" "$TREE/libexec" "$TREE/share" "$TREE/plugins"
 
 BINS="stereo_parse stereo_pprc stereo_corr stereo_rfne stereo_fltr stereo_tri point2dem mapproject_single"
 for b in $BINS; do cp "$PREFIX/bin/$b" "$TREE/bin/"; done
@@ -42,9 +42,10 @@ while read -r n; do
         cp "$real" "$TREE/lib/${soname:-$n}"
       fi
       # A NEEDED name that differs from the SONAME (e.g. libblas.so.3 ->
-      # libopenblas.so.0) gets a symlink so the loader finds it.
+      # libopenblas.so.0) is recorded; consumers are rewritten below so the
+      # tree needs no symlinks (and no duplicate copies).
       soname=$(readelf -d "$real" | awk -F'[][]' '/SONAME/{print $2}')
-      [ -n "$soname" ] && [ "$soname" != "$n" ] && [ ! -e "$TREE/lib/$n" ] && ln -s "$soname" "$TREE/lib/$n"
+      [ -n "$soname" ] && [ "$soname" != "$n" ] && echo "$n $soname" >> "$OUT/renames.txt"
       break
     fi
   done
@@ -68,6 +69,16 @@ if [ -n "${ICU_STUB:-}" ]; then
   for f in "$TREE"/lib/libicudata.so.*; do [ -L "$f" ] || cp "$ICU_STUB" "$f"; done
   echo "ICU data replaced by $ICU_STUB"
 fi
+if [ -s "$OUT/renames.txt" ]; then
+  sort -u "$OUT/renames.txt" -o "$OUT/renames.txt"
+  for f in "$TREE"/lib/*.so* "$TREE"/bin/*; do
+    file "$f" | grep -q ELF || continue
+    while read -r old new; do
+      readelf -d "$f" | grep -q "\[$old\]" && patchelf --replace-needed "$old" "$new" "$f"
+    done < "$OUT/renames.txt"
+  done
+  echo "rewrote NEEDED: $(tr '\n' ' ' < "$OUT/renames.txt")"
+fi
 echo "raw tree: $(du -sm "$TREE" | cut -f1) MB"
 strip --strip-unneeded "$TREE"/lib/*.so* "$TREE"/bin/stereo_* "$TREE"/bin/point2dem "$TREE"/bin/mapproject_single 2>/dev/null || true
 for f in "$TREE"/bin/stereo_parse "$TREE"/bin/stereo_pprc "$TREE"/bin/stereo_corr "$TREE"/bin/stereo_rfne \
@@ -85,7 +96,9 @@ python3 - "$TREE" "$OUT" "$MAX_LAYERS" "$LIMIT" <<'PY'
 import os, sys, subprocess
 tree, out, maxl, limit = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 def size(p):
-    return sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(p) for f in fs) if os.path.isdir(p) else os.path.getsize(p)
+    if os.path.isdir(p):
+        return sum(os.lstat(os.path.join(r, f)).st_size for r, _, fs in os.walk(p) for f in fs)
+    return os.lstat(p).st_size
 base = [d for d in os.listdir(tree) if d != 'lib']
 layers = [[os.path.join(tree, d) for d in base]]
 libs = sorted((os.path.join(tree, 'lib', f) for f in os.listdir(os.path.join(tree, 'lib'))), key=size, reverse=True)

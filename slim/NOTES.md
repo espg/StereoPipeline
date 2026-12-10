@@ -557,3 +557,47 @@ built and tested against the real `libicuuc`: `u_init` succeeds and
 "utf8" (the algorithmic converters need no data). Locale, collation and
 break-iteration data are absent; nothing on the stereo path uses them.
 Validation on the full test case is below.
+
+| no-ISIS build (4.4) | B | 0 | 0 | 98.63 | 714 s, 2 procs (contended) | `cmp`: byte-identical |
+
+(Row for the DEM comparison table above: the ISIS-free build also gives a
+byte-identical DEM mosaic to master. Valid 98.63% here vs 98.50% in the
+earlier master row is the same mosaic; the earlier figure came from the
+diff raster, which is masked where either DEM is nodata.)
+
+### Combined variant: ASP_STEREO_ONLY=ON + USE_ISIS=OFF (+ no PCL)
+
+Build 5:44, 79 tools, 7 ASP libraries, 63 MB install. Per-tile closure
+125 libraries, 349.3 MB raw. Families (raw): ceres+BLAS 97.5, GDAL 68.4,
+other 64.5, codecs 48.4, ICU 41.4, Python 33.5, ASP+VW 27.0, OpenCV 18.5,
+PDAL 13.7, crypto 12.8. Gone compared with the no-ISIS build: MVE,
+texrecon, X11 (nothing needs `libX11` any more).
+
+## Phase 5: layers
+
+`slim/make_layers.sh install-slim install-vw/lib asp_deps OUT`: copies the
+8 per-tile binaries, `mapproject`, `stereo_tile`, `stereo_dist`, the
+`asp_*.py` modules, each distinct library of the closure once under its
+SONAME (consumers whose NEEDED name differs, `libblas.so.3`,
+`libcblas.so.3`, `liblapack.so.3` -> `libopenblas.so.0`, are rewritten
+with `patchelf --replace-needed`, so the tree has no symlinks),
+`share/gdal` (4 MB), `share/proj` (10 MB, `proj.db` 9.7 MB), `plugins/`
+(ASP correlation plugins 1 MB, usgscsm 5 MB); strips everything; sets
+RPATH to `$ORIGIN/../lib` / `$ORIGIN`; splits `lib/` into zips first-fit
+by size.
+
+| tree | raw | stripped, unzipped total | zipped |
+|---|---|---|---|
+| no-ISIS, not stereo-only (first run) | 362 MB | 264 MB (incl. 1 MB IsisPreferences, 2 MB mve/texrecon) | 99 MB |
+| stereo-only + no-ISIS, real ICU data | 357 MB | 250 MB | ~97 MB |
+| stereo-only + no-ISIS, ICU stand-in | 326 MB | 218 MB | ~85 MB |
+
+(The first split printed "334 MB" / "301 MB" totals: a counting bug, the
+BLAS symlinks were sized as full copies. `du` figures above are right; the
+script now uses `lstat` and has no symlinks.)
+
+With the genuine ICU data the tree sits exactly at the 250 MB limit, with
+no room for the function code. With the stand-in it is 218 MB: fits, with
+32 MB to spare, in 2 to 3 layers (the `lib/` zip is ~75 MB compressed,
+under the 50 MB direct-upload limit only if split further, or upload via
+S3 which allows 250 MB).

@@ -1,0 +1,13 @@
+# Work image for the slim ASP build experiments (linux/arm64).
+# Build:  podman build --platform linux/arm64 -t asp-slim-work slim/
+# Run:    podman run --rm -it --platform linux/arm64 -v ~/ignore/asp-slim:/work -v $PWD:/src asp-slim-work
+FROM docker.io/library/ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    binutils patchelf zip unzip bzip2 xz-utils time file curl ca-certificates \
+    git python3 python3-pip jq less vim-tiny procps \
+    libx11-6 libxau6 libice6 libsm6 zstd \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip3 install --no-cache-dir --break-system-packages awscli
+WORKDIR /work
+CMD ["bash"]

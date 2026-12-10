@@ -320,3 +320,38 @@ roughly 190 MB stripped) is necessary but not quite sufficient on its own;
 ISIS + Python + Qt (about 120 MB raw) is the second cut.
 
 DEM comparison with the pruned tree: pending (run after the timing below).
+
+## Phase 4: cut PCL and the unused components
+
+### 4.1 PCL replaced by a small writer (commit "Replace PCL with a small binary PCD/PLY writer")
+
+ASP called PCL in two places only, both to write files:
+`PclIO/PclIO.cc` (`savePLYFileBinary` of `PointXYZI`, `savePCDFileBinary`
+of `PointNormal`, for `pc_filter`) and `Rig/RigUtils.cc` (one
+`savePCDFileBinary` of an organized `PointNormal` cloud for voxblox).
+
+New `PclIO/PointCloudWriter.{h,cc}`: `writePcdBinary(file, width, height,
+points)` and `writePlyBinary(file, points)` with packed 7-float and 4-float
+point structs. They reproduce PCL's output exactly, including the
+`element face 0` / `element camera 1` block (17 floats, 2 ints = viewport
+N x 1, 2 floats) PCL appends to binary PLY. The three `normal_y`
+assignments in `RigUtils.cc` were kept as they are (upstream bug, not
+fixed here); `normal_z` and `curvature` are set to 0 explicitly, which is
+what PCL's default-constructed `PointNormal` gave.
+
+Verification: `pc_filter` from the stock release and from the new build on
+the same tile cloud (`run-PC.tif`, `run-L.tif`, 2,248,739 points):
+
+| file | old (PCL) | new | cmp |
+|---|---|---|---|
+| `.ply` | 35,980,577 B | 35,980,577 B | identical |
+| `.pcd` | 62,964,929 B | 62,964,929 B | identical |
+
+CMake: removed the `find_external_library(PCL ...)` block, `PCL_LIBRARIES`
+from `ASP_3RD_PARTY_LIBS`, and `pcl_*` from `ASP_PCLIO_LIB_DEPENDENCIES`;
+dropped `ASP_HAVE_PKG_PCL` from `asp_config.h.in`. Build: 5:34, same as
+before.
+
+Closure of the per-tile binaries after 4.1: 263 libs, 713 MB (ASP's own
+libs 16.6 MB instead of 27.2). `libpcl_io` (and so all of VTK, 250 MB)
+is now held in by `libisis.so` alone; no ASP library needs PCL.

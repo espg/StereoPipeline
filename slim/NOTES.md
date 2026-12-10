@@ -778,3 +778,24 @@ curl, crypto, ...) would be taken from the image, including a libstdc++
 older than the one the layer was built with. `make_layers.sh` now sets
 `DT_RPATH` (`patchelf --force-rpath`), which the loader consults before
 `LD_LIBRARY_PATH`, on every binary and library in the tree.
+
+### Final run in the Lambda image (DT_RPATH tree)
+
+Final zips (`~/ignore/asp-slim/layers`): `layer1.zip` 5.5 MB
+(sha256 6d2c4e84...), `layer2.zip` 78.9 MB (sha256 05b4377f...); 223.3 MiB
+unzipped in total. In `public.ecr.aws/lambda/python:3.13-arm64`,
+`--memory 10g --cpus 6`, `LD_LIBRARY_PATH` as Lambda sets it
+(`/var/lang/lib:/lib64:/usr/lib64:...:/opt/lib`):
+
+- every library of `stereo_corr` resolves from `/opt/lib` except libc,
+  libm, libdl, libpthread, librt, libutil, libresolv from `/lib64`; no
+  "version information" warnings; 0 unresolved
+- `mapproject_single` right strip, 6 threads: 8.1 s
+- `stereo_tile --tile-index 10`, 6 threads, pprc through point2dem:
+  66.9 s wall; `run-DEM.tif`, `run-PC.tif`, `run-F.tif` byte-identical to
+  the master build's
+- container peak memory 1,883 MiB for mapproject_single + tile together
+  (tile alone measured 1,523 to 1,539 MiB in the two earlier runs)
+
+**Phase 5 check: pass.** 223 MiB of 250 MiB, 2 of 5 layers, a tile runs
+in the Lambda base image with the managed Python runtime.

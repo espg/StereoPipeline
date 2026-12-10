@@ -662,3 +662,26 @@ identical to the master build's tiles**. The run stopped only at the final
 mosaic because `dem_mosaic` was not in the tree; it is now shipped (1 MB).
 So the DG camera XML parses correctly through xerces-c with an ICU that has
 no data, and nothing else on the tile path misses it.
+
+### Final build: 2.34 sysroot
+
+`sysroot_linux-aarch64-2.34-ha02d93b_3` + its dependency
+`kernel-headers_linux-aarch64-5.14.0-h05a177a_3` extracted to
+`/vol/sysroot234`; VW and the slim ASP rebuilt with
+`--sysroot=<that>/aarch64-conda-linux-gnu/sysroot` in
+`CMAKE_{C,CXX}_FLAGS` and in both linker flag sets (passing the linker
+flags explicitly replaces CMake's `LDFLAGS` seeding, so `$LDFLAGS` is
+repeated to keep `--as-needed`). VW `make -j6` 111 s, ASP 240 s. Highest
+glibc symbol version in every ASP/VW library and binary: **GLIBC_2.34**.
+
+Final layer set (`/vol/layers-final`, zips in `~/ignore/asp-slim/layers`),
+stereo-only + no ISIS + no PCL + ICU stand-in + `dem_mosaic`:
+
+| | unzipped | zipped |
+|---|---|---|
+| layer1.zip: bin (11 tools, incl. python drivers), libexec (10 .py), plugins (stereo 1 MiB, usgscsm 5), share (gdal 4, proj 10) | 21.3 MiB | 5.1 MiB |
+| layer2.zip: lib, 125 files | 201.8 MiB | 75.3 MiB |
+| **total** | **223.1 MiB of 250 MiB** | 80.4 MiB |
+
+Highest glibc version required anywhere in the tree: GLIBC_2.34. No
+symlinks, RPATH `$ORIGIN/../lib`; nothing from the build image.

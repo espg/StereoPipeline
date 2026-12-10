@@ -13,7 +13,7 @@
 # transitive DT_NEEDED closure with closure.py and copy each distinct real
 # file once (no symlink chains); add share/gdal, share/proj, the CSM plugin
 # directory and ASP's own plugins; strip; set RPATH to $ORIGIN/../lib;
-# split lib/ into zips, each under 250 MB unzipped, largest files first.
+# split lib/ into zips, each under 250 MiB unzipped, largest files first.
 set -eu
 PREFIX=$1; VWLIB=$2; DEPS=$3; OUT=$4; MAX_LAYERS=${5:-5}
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -79,19 +79,19 @@ if [ -s "$OUT/renames.txt" ]; then
   done
   echo "rewrote NEEDED: $(tr '\n' ' ' < "$OUT/renames.txt")"
 fi
-echo "raw tree: $(du -sm "$TREE" | cut -f1) MB"
+echo "raw tree: $(du -sm "$TREE" | cut -f1) MiB"
 strip --strip-unneeded "$TREE"/lib/*.so* "$TREE"/bin/stereo_* "$TREE"/bin/point2dem "$TREE"/bin/mapproject_single 2>/dev/null || true
 for f in "$TREE"/bin/stereo_parse "$TREE"/bin/stereo_pprc "$TREE"/bin/stereo_corr "$TREE"/bin/stereo_rfne \
          "$TREE"/bin/stereo_fltr "$TREE"/bin/stereo_tri "$TREE"/bin/point2dem "$TREE"/bin/mapproject_single; do
   patchelf --set-rpath '$ORIGIN/../lib' "$f"
 done
 for f in "$TREE"/lib/*.so*; do patchelf --set-rpath '$ORIGIN' "$f" 2>/dev/null || true; done
-echo "stripped tree: $(du -sm "$TREE" | cut -f1) MB"
-du -sm "$TREE"/* | sort -rn | awk '{printf "  %5d MB  %s\n", $1, $2}'
+echo "stripped tree: $(du -sm "$TREE" | cut -f1) MiB"
+du -sm "$TREE"/* | sort -rn | awk '{printf "  %5d MiB  %s\n", $1, $2}'
 
 # Split: layer1 = everything but lib/; the rest = lib/ files, first-fit by size.
 cd "$OUT"
-LIMIT=$((250*1024*1024))
+LIMIT=262144000   # Lambda: 250 MiB unzipped, all layers plus function code
 python3 - "$TREE" "$OUT" "$MAX_LAYERS" "$LIMIT" <<'PY'
 import os, sys, subprocess
 tree, out, maxl, limit = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
@@ -111,11 +111,12 @@ for l in libs:
         bins.append([l]); fill.append(s)
 layers += bins
 total = size(tree)
-print(f'total unzipped: {total/1e6:.1f} MB, layers: {len(layers)} (limit {maxl})')
+MiB = 1024*1024
+print(f'total unzipped: {total/MiB:.1f} MiB of 250 MiB, layers: {len(layers)} (limit {maxl})')
 for i, files in enumerate(layers, 1):
     zp = os.path.join(out, f'layer{i}.zip')
     rel = [os.path.relpath(f, tree) for f in files]
     subprocess.run(['zip', '-q', '-r', '-9', '-y', zp] + rel, cwd=tree, check=True)
-    print(f'  layer{i}.zip: {sum(size(f) for f in files)/1e6:7.1f} MB unzipped, {os.path.getsize(zp)/1e6:7.1f} MB zipped, {len(files)} entries')
-print('FITS' if total <= 250e6 and len(layers) <= maxl else 'DOES NOT FIT')
+    print(f'  layer{i}.zip: {sum(size(f) for f in files)/MiB:7.1f} MiB unzipped, {os.path.getsize(zp)/MiB:7.1f} MiB zipped, {len(files)} entries')
+print('FITS' if total <= limit and len(layers) <= maxl else 'DOES NOT FIT')
 PY

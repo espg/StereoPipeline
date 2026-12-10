@@ -586,58 +586,25 @@ with `patchelf --replace-needed`, so the tree has no symlinks),
 RPATH to `$ORIGIN/../lib` / `$ORIGIN`; splits `lib/` into zips first-fit
 by size.
 
-| tree | raw | stripped, unzipped total | zipped |
+Lambda's limit is 262,144,000 bytes = 250 MiB unzipped for the function
+code plus all layers; sizes below are MiB (`du -sm`).
+
+| tree | raw | stripped, unzipped total | lib zip |
 |---|---|---|---|
-| no-ISIS, not stereo-only (first run) | 362 MB | 264 MB (incl. 1 MB IsisPreferences, 2 MB mve/texrecon) | 99 MB |
-| stereo-only + no-ISIS, real ICU data | 357 MB | 250 MB | ~97 MB |
-| stereo-only + no-ISIS, ICU stand-in | 326 MB | 218 MB | ~85 MB |
+| no-ISIS, not stereo-only (first run) | 345 | 252 (incl. 1 IsisPreferences, 2 mve/texrecon) | 89 |
+| stereo-only + no-ISIS, real ICU data | 345 | 252.8 | 88.4 |
+| stereo-only + no-ISIS, ICU stand-in | 315 | **221.2** | 76.2 |
 
-(The first split printed "334 MB" / "301 MB" totals: a counting bug, the
-BLAS symlinks were sized as full copies. `du` figures above are right; the
-script now uses `lstat` and has no symlinks.)
+(An earlier printout said "334 MB"/"301 MB": a counting bug, the three
+BLAS symlinks were sized as full copies. The script now rewrites the
+consumers' NEEDED entries with `patchelf --replace-needed` instead of
+making symlinks, uses `lstat`, and reports MiB.)
 
-With the genuine ICU data the tree sits exactly at the 250 MB limit, with
-no room for the function code. With the stand-in it is 218 MB: fits, with
-32 MB to spare, in 2 to 3 layers (the `lib/` zip is ~75 MB compressed,
-under the 50 MB direct-upload limit only if split further, or upload via
-S3 which allows 250 MB).
+With the genuine ICU data the tree is 2.8 MiB over the limit before any
+function code. With the stand-in it is 221 MiB: **fits**, with 29 MiB to
+spare, as 2 layers (`layer1.zip`: bin, libexec, plugins, share, 20 MiB
+unzipped / 5 MiB zipped; `layer2.zip`: lib, 201 MiB unzipped / 76 MiB
+zipped). The 76 MiB zip is above the 50 MB direct-upload limit, so publish
+it from S3 (or split `lib/` into two zips; `make_layers.sh` splits by
+unzipped size only). Zips: `~/ignore/asp-slim/layers/`.
 
-## Questions and offers for the ASP maintainers
-
-1. `stereo_dist`/`stereo_tile` with `--stereo-algorithm asp_mgm` (any SGM
-   variant) fails in `stereo_corr`: the padded tile is larger than
-   `--corr-tile-size` and `stereo_tile` does not raise it the way
-   `parallel_stereo` does (`tile_run`). Workaround `--corr-tile-size
-   <tile + 2*padding>`. Should `stereo_tile` set it automatically?
-2. `USE_ISIS=OFF` did not build on master (`bundle_adjust.cc`,
-   `jitter_solve.cc`: unguarded ISIS cnet calls; `cam_gen.cc`: a type
-   used outside its guard). Fix on branch `slim-build`, commit "Guard the
-   remaining ISIS uses so USE_ISIS=OFF builds". Would a CI job with
-   `-DUSE_ISIS=OFF` be welcome?
-3. `CORE_ASP_ONLY`'s Rig source filter (`REGEX "texture"`) is
-   case-sensitive and never matched `TextureProcessing.cc`; also
-   `RigOptimizer.cc` includes it. Fixed in the same branch.
-4. PCL was used only to write PCD/PLY files. A 100-line writer reproduces
-   PCL's output byte for byte and removes PCL (and with it VTK, 250 MB)
-   from every ASP library's closure. Acceptable upstream?
-5. A `ASP_STEREO_ONLY` CMake option (no GUI/Qt/QWT, SfS, PcAlign, MVE,
-   texrecon, rig_calibrator) cuts the build to 3 minutes and the install to
-   63 MB. Acceptable upstream, perhaps merged with `CORE_ASP_ONLY`?
-6. Build procedure: with the conda env activated, `LDFLAGS` carries
-   `-Wl,--as-needed` and both VW and ASP inherit it, which already halves
-   the release's library closure (962 -> 723 MB). The 3.7.0 release was
-   evidently linked without it. Could BinaryBuilder link with
-   `--as-needed`? Independently of Lambda, the tarball would shrink and
-   every tool would start faster (390 libraries are mapped per process
-   today).
-7. `Core/EnvUtils.cc` aborts when `share/gdal`/`share/proj` are not next to
-   `bin/`, even if `GDAL_DATA`/`PROJ_LIB` are set, so a plain
-   `make install` without ISIS cannot run. Should the env vars be honoured
-   when set, or `make install` copy the data directories?
-8. `Rig/RigUtils.cc`: `normal_y` is assigned three times when writing the
-   voxblox PCD; `normal_z` (intersection error) is never set. Not fixed
-   here (behaviour preserved).
-9. `libAspRig` is the only reason `libopencv_imgcodecs` and ~20 MB of
-   AV1/webp/jasper/OpenEXR codecs are in the stereo closure
-   (`RigImageIO.cc`, `MergeMaps.cc`). Reading through VW/GDAL instead
-   would drop them.

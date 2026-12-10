@@ -50,12 +50,17 @@ while read -r n; do
     fi
   done
 done < "$OUT/closure_names.txt"
-# System X11 client libs are not in the Lambda image; take them from the host image.
-for l in libX11.so.6 libXau.so.6 libcrypt.so.1 libgomp.so.1; do
+# Libraries the closure needs but found neither in the ASP tree nor in the
+# conda prefix (closure.py prints them as "missing"), e.g. libX11 for builds
+# that still carry Qt. Take them from the conda prefix if it has them, else
+# from the build image; they are absent in the Lambda image.
+python3 -I "$HERE/closure.py" $LIBDIRS $(for b in $BINS; do echo bin/$b; done) \
+  | awk '/^missing:/{for(i=2;i<=NF;i++) print $i}' > "$OUT/missing.txt"
+while read -r l; do
   [ -e "$TREE/lib/$l" ] && continue
-  src=$(ls /lib/aarch64-linux-gnu/$l /usr/lib/aarch64-linux-gnu/$l "$DEPS/lib/$l" 2>/dev/null | head -1)
-  [ -n "$src" ] && cp -L "$src" "$TREE/lib/$l"
-done
+  src=$(ls "$DEPS/lib/$l" /lib/aarch64-linux-gnu/$l /usr/lib/aarch64-linux-gnu/$l 2>/dev/null | head -1)
+  if [ -n "$src" ]; then cp -L "$src" "$TREE/lib/$l"; echo "added missing $l from $src"; else echo "WARNING: $l not found"; fi
+done < "$OUT/missing.txt"
 
 cp -rL "$DEPS/share/gdal" "$TREE/share/gdal"
 cp -rL "$DEPS/share/proj" "$TREE/share/proj"
@@ -87,6 +92,7 @@ for f in "$TREE"/bin/stereo_parse "$TREE"/bin/stereo_pprc "$TREE"/bin/stereo_cor
 done
 for f in "$TREE"/lib/*.so*; do patchelf --set-rpath '$ORIGIN' "$f" 2>/dev/null || true; done
 echo "stripped tree: $(du -sm "$TREE" | cut -f1) MiB"
+echo "highest glibc symbol version required: $(for f in "$TREE"/lib/*.so* "$TREE"/bin/*; do objdump -T "$f" 2>/dev/null | grep -oE 'GLIBC_2\.[0-9]+'; done | sort -t. -k2 -n -u | tail -1) (Amazon Linux 2023 has 2.34)"
 du -sm "$TREE"/* | sort -rn | awk '{printf "  %5d MiB  %s\n", $1, $2}'
 
 # Split: layer1 = everything but lib/; the rest = lib/ files, first-fit by size.

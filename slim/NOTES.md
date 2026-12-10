@@ -608,3 +608,37 @@ zipped). The 76 MiB zip is above the 50 MB direct-upload limit, so publish
 it from S3 (or split `lib/` into two zips; `make_layers.sh` splits by
 unzipped size only). Zips: `~/ignore/asp-slim/layers/`.
 
+
+## Phase 5 blocker found and fixed: glibc 2.39 sysroot
+
+Unzipping the two layers under `/opt` in `public.ecr.aws/lambda/python:3.13-arm64`
+(AL2023, glibc 2.34) and running `stereo_corr`:
+
+```
+/lib64/libc.so.6: version `GLIBC_2.38' not found (required by /opt/lib/libVwFileIO.so)
+/lib64/libm.so.6: version `GLIBC_2.35' not found (required by /opt/lib/libVwCamera.so)
+```
+
+The `asp_deps_linux_arm_v1` toolchain ships `sysroot_linux-aarch64 2.39`
+(`conda-meta/sysroot_linux-aarch64-2.39-h934ec21_6.json`; its
+`sysroot/lib64/libc.so.6` is glibc 2.39). Code compiled with it binds
+`strtol`/`sscanf` to the C23 wrappers `__isoc23_strtol@GLIBC_2.38`,
+`__isoc23_sscanf@GLIBC_2.38` and `hypot@GLIBC_2.35`. Every ASP and VW
+library we built, and the stereo binaries, need GLIBC_2.38. The conda-forge
+dependency libraries (gdal, opencv, ceres, openblas, proj, ...) need only
+GLIBC_2.17, so the problem is confined to what the ASP toolchain compiles.
+
+**The stock 3.7.0 aarch64 release has the same requirement**: its
+`libAspCore.so`/`libVwFileIO.so` need GLIBC_2.38 and
+`libexec/constants.sh` has `BAKED_LIBC_VERSION="2.39"`. Stock ASP for
+aarch64 therefore cannot run on Amazon Linux 2023 at all (nor on RHEL 9 /
+Ubuntu 22.04). That is a question for upstream (added to the list).
+
+The build image also contributed: `make_layers.sh` copied Ubuntu 24.04's
+`libX11`/`libXau`/`libcrypt` (glibc 2.38) unconditionally; nothing in the
+slim closure needs them. Now only libraries `closure.py` reports as missing
+are added, preferring the conda prefix.
+
+Fix: conda-forge has `sysroot_linux-aarch64` 2.17, 2.28, 2.34 and 2.39.
+Rebuild VW and ASP with `--sysroot=<sysroot 2.34>` (exactly AL2023's glibc)
+in the compiler and linker flags. Dependencies stay as they are.

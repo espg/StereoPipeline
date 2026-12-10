@@ -6,7 +6,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     binutils patchelf zip unzip bzip2 xz-utils time file curl ca-certificates \
     git python3 python3-pip jq less vim-tiny procps \
-    libx11-6 libxau6 libice6 libsm6 \
+    libx11-6 libxau6 libice6 libsm6 zstd \
     && rm -rf /var/lib/apt/lists/* \
     && pip3 install --no-cache-dir --break-system-packages awscli
 WORKDIR /work

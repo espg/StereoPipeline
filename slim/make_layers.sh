@@ -20,7 +20,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 TREE=$OUT/asp
 rm -rf "$TREE" "$OUT"/layer*.zip "$OUT"/renames.txt; mkdir -p "$TREE/bin" "$TREE/lib" "$TREE/libexec" "$TREE/share" "$TREE/plugins"
 
-BINS="stereo_parse stereo_pprc stereo_corr stereo_rfne stereo_fltr stereo_tri point2dem mapproject_single"
+BINS="stereo_parse stereo_pprc stereo_corr stereo_rfne stereo_fltr stereo_tri point2dem mapproject_single dem_mosaic"
 for b in $BINS; do cp "$PREFIX/bin/$b" "$TREE/bin/"; done
 cp "$PREFIX/bin/stereo_tile" "$PREFIX/bin/stereo_dist" "$PREFIX/bin/mapproject" "$TREE/bin/"
 cp "$PREFIX"/libexec/asp_*.py "$TREE/libexec/"

@@ -2,7 +2,7 @@
 # Assemble the minimal ASP tree one stereo tile needs and package it as
 # Lambda layer zips.
 #
-# usage: make_layers.sh INSTALL_PREFIX VW_LIB_DIR DEPS_DIR OUT_DIR [MAX_LAYERS]
+# usage: [ICU_STUB=path/libicudata.so.NN] make_layers.sh INSTALL_PREFIX VW_LIB_DIR DEPS_DIR OUT_DIR [MAX_LAYERS]
 #
 #   INSTALL_PREFIX  ASP install (bin/, lib/libAsp*.so, plugins/, libexec/*.py)
 #   VW_LIB_DIR      directory with libVw*.so
@@ -63,6 +63,11 @@ cp -rL "$PREFIX/plugins/." "$TREE/plugins/" 2>/dev/null || true
 # IsisPreferences is only looked up by builds with ISIS.
 [ -e "$DEPS/IsisPreferences" ] && [ -e "$TREE/lib/libisis.so" ] && cp "$DEPS/IsisPreferences" "$TREE/"
 
+# Optional: replace the ICU data library with the small stand-in (see icudata_stub.c).
+if [ -n "${ICU_STUB:-}" ]; then
+  for f in "$TREE"/lib/libicudata.so.*; do [ -L "$f" ] || cp "$ICU_STUB" "$f"; done
+  echo "ICU data replaced by $ICU_STUB"
+fi
 echo "raw tree: $(du -sm "$TREE" | cut -f1) MB"
 strip --strip-unneeded "$TREE"/lib/*.so* "$TREE"/bin/stereo_* "$TREE"/bin/point2dem "$TREE"/bin/mapproject_single 2>/dev/null || true
 for f in "$TREE"/bin/stereo_parse "$TREE"/bin/stereo_pprc "$TREE"/bin/stereo_corr "$TREE"/bin/stereo_rfne \

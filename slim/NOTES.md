@@ -652,3 +652,13 @@ in the compiler and linker flags. Dependencies stay as they are.
     too. conda-forge offers `sysroot_linux-aarch64` 2.17/2.28/2.34;
     BinaryBuilder could pin 2.28 or 2.34 as the x86 builds historically
     did with 2.17.
+
+### Validation of the assembled stand-in tree (full test case)
+
+`run_test.sh` with the assembled tree's `bin/` (stereo-only, no ISIS, no
+PCL, ICU stand-in, 2.39-sysroot build) in the work container: mapproject
+of both strips OK (9.2 s / 8.0 s), all 16 tile DEMs produced and **byte-
+identical to the master build's tiles**. The run stopped only at the final
+mosaic because `dem_mosaic` was not in the tree; it is now shipped (1 MB).
+So the DG camera XML parses correctly through xerces-c with an ICU that has
+no data, and nothing else on the tile path misses it.

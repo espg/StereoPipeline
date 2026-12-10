@@ -42,9 +42,14 @@ step "glibc 2.34 sysroot (Amazon Linux 2023)"
 # need only glibc 2.17.
 SYSROOT_PKG=sysroot_linux-aarch64-2.34-ha02d93b_3.conda
 [ -s "$WORK/deps/$SYSROOT_PKG" ] || curl -sSL -o "$WORK/deps/$SYSROOT_PKG" "https://conda.anaconda.org/conda-forge/noarch/$SYSROOT_PKG"
-if [ ! -d "$VOL/sysroot234/aarch64-conda-linux-gnu/sysroot" ]; then
+# The sysroot package depends on kernel-headers_linux-aarch64 (linux/*.h).
+KH_PKG=kernel-headers_linux-aarch64-4.18.0-h5b4a56d_18.conda
+[ -s "$WORK/deps/$KH_PKG" ] || curl -sSL -o "$WORK/deps/$KH_PKG" "https://conda.anaconda.org/conda-forge/noarch/$KH_PKG"
+if [ ! -e "$VOL/sysroot234/aarch64-conda-linux-gnu/sysroot/usr/include/linux/errno.h" ]; then
   mkdir -p "$VOL/sysroot234" && cd "$VOL/sysroot234"
-  unzip -qo "$WORK/deps/$SYSROOT_PKG" -d pkg && tar --use-compress-program=unzstd -xf pkg/pkg-*.tar.zst && rm -rf pkg
+  for p in "$SYSROOT_PKG" "$KH_PKG"; do
+    unzip -qo "$WORK/deps/$p" -d pkg && tar --use-compress-program=unzstd -xf pkg/pkg-*.tar.zst && rm -rf pkg
+  done
 fi
 SR="--sysroot=$VOL/sysroot234/aarch64-conda-linux-gnu/sysroot"
 # Passing the linker flags explicitly replaces CMake's LDFLAGS seeding, so

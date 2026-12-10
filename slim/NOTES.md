@@ -507,3 +507,53 @@ installed but `share/gdal` is not; the release tarball copies them in.
 Consequence for Lambda: the layer must be one tree with `bin/`, `lib/`,
 `plugins/`, `share/gdal`, `share/proj` (and `IsisPreferences` if ISIS is
 kept); environment variables alone cannot redirect the data lookup.
+
+### 4.3 result: ASP_STEREO_ONLY builds
+
+With ISIS on: `make -j6` 3:04 (was 5:34), 79 tools, 8 ASP libraries,
+63 MB install. Per-tile closure unchanged (270 libs, 721.7 MB), as
+expected: `--as-needed` had already dropped the GUI libraries from the
+stereo binaries; the option saves build time, dependencies and install
+size, not closure size.
+
+### 4.4 result: USE_ISIS=OFF closure (no-PCL tree)
+
+After the two fixes the per-tile closure is 162 libraries, 362 MB raw
+(see the layer assembly below for stripped numbers). Gone with ISIS:
+all of VTK, PCL, Qt (no `libQt6*` left at all), ISIS, embree, SPICE,
+most of Python's hold (`libpython3.13` stays, 6 MB stripped, because
+`libale`, needed by usgscsm, links it).
+
+### What is left and why (stripped, no-ISIS tree)
+
+| family | MB | held in by |
+|---|---|---|
+| GDAL stack (gdal, proj, geos, spatialite, tiff, curl, hdf5, netcdf, ...) | 60.8 | VW FileIO, ASP Core |
+| ICU (icudata 33.2, icuuc, icui18n) | 40.0 | xerces-c, libxml2, sqlite3 |
+| Ceres + SuiteSparse + OpenBLAS (24.1) | 35.1 | VW Math, ASP Camera/Core |
+| ASP + VW | 20.6 | |
+| other (jxl, OpenEXR, kml, lzma, csm/usgscsm, mve+texrecon 2) | 20.6 | gdal, imgcodecs, AspRig |
+| image codecs (avif/aom/SvtAv1/dav1d/rav1e/webp/xml2) | 17.2 | `libopencv_imgcodecs` <- `libAspRig` |
+| OpenCV (7 libs) | 15.7 | VW Image, ASP |
+| PDAL | 12.2 | point2dem |
+| crypto/krb5/ssl | 11.2 | libcurl <- gdal, pdal |
+| Python | 6.2 | libale <- usgscsm |
+| X11 (libX11, libXau) | 1.6 | ? (checked below) |
+
+`libopencv_imgcodecs` (and so ~20 MB of AV1/webp/jasper/OpenEXR codecs)
+is needed only by `libAspRig`: `RigImageIO.cc` (`cv::imread`/`imwrite`,
+used by `RigIo.cc` `readImageEntry` and `ImageLookup.cc`
+`adjustImageSize`, both reachable from jitter_solve's rig code) and
+`MergeMaps.cc`. Replacing those reads with VW's GDAL-based image I/O would
+remove the chain; that is an upstream refactor, not done here.
+
+### ICU data stand-in (slim/icudata_stub.c)
+
+`libicudata.so.78` is a 33 MB data blob. ASP reaches ICU only through
+xerces-c (DG camera XML), libxml2 and sqlite3's ICU extension. A 70 KB
+replacement exporting `icudt78_dat` as a valid empty `CmnD` package was
+built and tested against the real `libicuuc`: `u_init` succeeds and
+`ucnv_open` works for UTF-8, UTF-16, ISO-8859-1, US-ASCII and the alias
+"utf8" (the algorithmic converters need no data). Locale, collation and
+break-iteration data are absent; nothing on the stereo path uses them.
+Validation on the full test case is below.

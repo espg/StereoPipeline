@@ -43,7 +43,7 @@ step "glibc 2.34 sysroot (Amazon Linux 2023)"
 SYSROOT_PKG=sysroot_linux-aarch64-2.34-ha02d93b_3.conda
 [ -s "$WORK/deps/$SYSROOT_PKG" ] || curl -sSL -o "$WORK/deps/$SYSROOT_PKG" "https://conda.anaconda.org/conda-forge/noarch/$SYSROOT_PKG"
 # The sysroot package depends on kernel-headers_linux-aarch64 (linux/*.h).
-KH_PKG=kernel-headers_linux-aarch64-4.18.0-h5b4a56d_18.conda
+KH_PKG=kernel-headers_linux-aarch64-5.14.0-h05a177a_3.conda
 [ -s "$WORK/deps/$KH_PKG" ] || curl -sSL -o "$WORK/deps/$KH_PKG" "https://conda.anaconda.org/conda-forge/noarch/$KH_PKG"
 if [ ! -e "$VOL/sysroot234/aarch64-conda-linux-gnu/sysroot/usr/include/linux/errno.h" ]; then
   mkdir -p "$VOL/sysroot234" && cd "$VOL/sysroot234"

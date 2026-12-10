@@ -4,7 +4,7 @@
 # in $VOL (a native filesystem: a podman volume, not a macOS bind mount, see
 # NOTES.md). Downloads about 1.9 GB of dependency tarballs into $WORK.
 #
-# usage: build_slim.sh [VOL=/vol] [WORK=/work] [SRC=/src]
+# usage: [VOL=/vol] [WORK=/work] [SRC=/src] build_slim.sh
 #   VOL   deps, sources, build trees, installs, layer output
 #   WORK  tarball cache (kept between runs)
 #   SRC   this StereoPipeline checkout (branch slim-build)
@@ -35,11 +35,27 @@ export CONDA_PREFIX="$VOL/deps/asp_deps"; export PATH="$CONDA_PREFIX/bin:$PATH"
 for f in "$CONDA_PREFIX"/etc/conda/activate.d/*.sh; do . "$f" > /dev/null 2>&1 || true; done
 echo "CC=$CC"
 
+step "glibc 2.34 sysroot (Amazon Linux 2023)"
+# The asp_deps toolchain carries a glibc 2.39 sysroot; code built with it
+# needs GLIBC_2.38 symbols that AL2023 (2.34) lacks. Compile and link
+# against conda-forge's 2.34 sysroot instead; the dependencies themselves
+# need only glibc 2.17.
+SYSROOT_PKG=sysroot_linux-aarch64-2.34-ha02d93b_3.conda
+[ -s "$WORK/deps/$SYSROOT_PKG" ] || curl -sSL -o "$WORK/deps/$SYSROOT_PKG" "https://conda.anaconda.org/conda-forge/noarch/$SYSROOT_PKG"
+if [ ! -d "$VOL/sysroot234/aarch64-conda-linux-gnu/sysroot" ]; then
+  mkdir -p "$VOL/sysroot234" && cd "$VOL/sysroot234"
+  unzip -qo "$WORK/deps/$SYSROOT_PKG" -d pkg && tar --use-compress-program=unzstd -xf pkg/pkg-*.tar.zst && rm -rf pkg
+fi
+SR="--sysroot=$VOL/sysroot234/aarch64-conda-linux-gnu/sysroot"
+# Passing the linker flags explicitly replaces CMake's LDFLAGS seeding, so
+# repeat $LDFLAGS (it carries -Wl,--as-needed).
+FLAGS=(-DCMAKE_C_FLAGS="$SR" -DCMAKE_CXX_FLAGS="$SR" -DCMAKE_EXE_LINKER_FLAGS="$LDFLAGS $SR" -DCMAKE_SHARED_LINKER_FLAGS="$LDFLAGS $SR")
+
 step "VisionWorkbench"
 mkdir -p "$VOL/src" "$VOL/build/vw"
 [ -d "$VOL/src/visionworkbench" ] || git clone -q "$VW_REPO" "$VOL/src/visionworkbench"
 cd "$VOL/build/vw"
-cmake "$VOL/src/visionworkbench" -DASP_DEPS_DIR="$CONDA_PREFIX" -DCMAKE_INSTALL_PREFIX="$VOL/install-vw" > cmake.log
+cmake "$VOL/src/visionworkbench" -DASP_DEPS_DIR="$CONDA_PREFIX" -DCMAKE_INSTALL_PREFIX="$VOL/install-vw" "${FLAGS[@]}" > cmake.log
 make -j"$JOBS" > make.log 2>&1 && make install > install.log
 
 step "StereoPipeline: stereo-only, no ISIS, no PCL"
@@ -47,7 +63,7 @@ mkdir -p "$VOL/build/asp-slim"; cd "$VOL/build/asp-slim"
 # VW gets its own prefix: an ASP install in the same prefix would shadow the
 # generated asp_config.h through VISIONWORKBENCH_INSTALL_DIR/include.
 cmake "$SRC" -DASP_DEPS_DIR="$CONDA_PREFIX" -DCMAKE_INSTALL_PREFIX="$VOL/install-slim" \
-      -DVISIONWORKBENCH_INSTALL_DIR="$VOL/install-vw" -DASP_STEREO_ONLY=ON -DUSE_ISIS=OFF > cmake.log
+      -DVISIONWORKBENCH_INSTALL_DIR="$VOL/install-vw" -DASP_STEREO_ONLY=ON -DUSE_ISIS=OFF "${FLAGS[@]}" > cmake.log
 make -j"$JOBS" > make.log 2>&1 && make install > install.log
 # Binaries look for share/gdal and share/proj next to bin/ (Core/EnvUtils.cc).
 mkdir -p "$VOL/install-slim/share"

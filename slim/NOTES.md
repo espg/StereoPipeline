@@ -642,3 +642,13 @@ are added, preferring the conda prefix.
 Fix: conda-forge has `sysroot_linux-aarch64` 2.17, 2.28, 2.34 and 2.39.
 Rebuild VW and ASP with `--sysroot=<sysroot 2.34>` (exactly AL2023's glibc)
 in the compiler and linker flags. Dependencies stay as they are.
+
+(Added to the upstream list:)
+
+10. The aarch64 Linux release (and `asp_deps_linux_arm_v1`) is built
+    against a glibc 2.39 sysroot (`BAKED_LIBC_VERSION="2.39"`), so it needs
+    GLIBC_2.38 symbols and does not start on Amazon Linux 2023, RHEL 9 or
+    Ubuntu 22.04 (glibc 2.34/2.35). The x86-64 release should be checked
+    too. conda-forge offers `sysroot_linux-aarch64` 2.17/2.28/2.34;
+    BinaryBuilder could pin 2.28 or 2.34 as the x86 builds historically
+    did with 2.17.

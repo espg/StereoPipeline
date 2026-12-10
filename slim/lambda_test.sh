@@ -19,6 +19,8 @@ PY
 chmod +x /opt/bin/*
 echo "image: $(. /etc/os-release; echo $PRETTY_NAME), $(ldd --version | head -1), $(python3 --version), $(nproc) cpus"
 echo "layers unzipped under /opt: $(du -sm /opt | cut -f1) MiB"
+echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+echo -n "libraries resolved outside /opt by stereo_corr: "; ldd /opt/bin/stereo_corr | grep -v "/opt/lib\|ld-linux\|linux-vdso" | awk "{print \$3}" | tr "\n" " "; echo
 export PATH=/opt/bin:$PATH CSM_PLUGIN_PATH=/opt/plugins/usgscsm
 echo -n "unresolved libraries: "; for b in /opt/bin/*; do file "$b" 2>/dev/null | grep -q ELF && ldd "$b" | grep "not found"; done | sort -u | tee /dev/stderr | wc -l
 stereo_corr --version | head -1 || { echo "stereo_corr does not start"; exit 1; }

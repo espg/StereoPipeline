@@ -88,8 +88,12 @@ if [ -s "$OUT/renames.txt" ]; then
 fi
 echo "raw tree: $(du -sm "$TREE" | cut -f1) MiB"
 strip --strip-unneeded "$TREE"/lib/*.so* $(for b in $BINS $GDAL_TOOLS; do echo "$TREE/bin/$b"; done) 2>/dev/null || true
-for b in $BINS $GDAL_TOOLS; do patchelf --set-rpath '$ORIGIN/../lib' "$TREE/bin/$b"; done
-for f in "$TREE"/lib/*.so*; do patchelf --set-rpath '$ORIGIN' "$f" 2>/dev/null || true; done
+# DT_RPATH (--force-rpath), not RUNPATH: Lambda exports LD_LIBRARY_PATH with
+# /lib64 ahead of /opt/lib, and LD_LIBRARY_PATH overrides RUNPATH but not
+# RPATH. Without this the image's libjson-c, libpcre2 and libstdc++ would
+# shadow the layer's copies.
+for b in $BINS $GDAL_TOOLS; do patchelf --force-rpath --set-rpath '$ORIGIN/../lib' "$TREE/bin/$b"; done
+for f in "$TREE"/lib/*.so*; do patchelf --force-rpath --set-rpath '$ORIGIN' "$f" 2>/dev/null || true; done
 echo "stripped tree: $(du -sm "$TREE" | cut -f1) MiB"
 echo "highest glibc symbol version required: $(for f in "$TREE"/lib/*.so* "$TREE"/bin/*; do objdump -T "$f" 2>/dev/null | grep -oE 'GLIBC_2\.[0-9]+'; done | sort -t. -k2 -n -u | tail -1) (Amazon Linux 2023 has 2.34)"
 du -sm "$TREE"/* | sort -rn | awk '{printf "  %5d MiB  %s\n", $1, $2}'

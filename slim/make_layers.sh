@@ -2,7 +2,7 @@
 # Assemble the minimal ASP tree one stereo tile needs and package it as
 # Lambda layer zips.
 #
-# usage: [ICU_STUB=path/libicudata.so.NN] make_layers.sh INSTALL_PREFIX VW_LIB_DIR DEPS_DIR OUT_DIR [MAX_LAYERS]
+# usage: [ICU_STUB=path/libicudata.so.NN] [NETLIB_DIR=prefix] [CC=compiler] make_layers.sh INSTALL_PREFIX VW_LIB_DIR DEPS_DIR OUT_DIR [MAX_LAYERS]
 #
 #   INSTALL_PREFIX  ASP install (bin/, lib/libAsp*.so, plugins/, libexec/*.py)
 #   VW_LIB_DIR      directory with libVw*.so
@@ -89,6 +89,17 @@ if [ -s "$OUT/renames.txt" ]; then
     done < "$OUT/renames.txt"
   done
   echo "rewrote NEEDED: $(tr '\n' ' ' < "$OUT/renames.txt")"
+fi
+# Optional: ship the netlib reference BLAS/LAPACK (NETLIB_DIR/lib) instead of
+# OpenBLAS, behind a libopenblas.so.0 shim (see openblas_shim.c). Consumers
+# keep their NEEDED libopenblas.so.0; the shim pulls in the three netlib
+# libraries, from which the BLAS/LAPACK symbols then resolve.
+if [ -n "${NETLIB_DIR:-}" ]; then
+  rm -f "$TREE/lib/libopenblas.so.0"
+  for l in libblas.so.3 libcblas.so.3 liblapack.so.3; do cp -L "$NETLIB_DIR/lib/$l" "$TREE/lib/$l"; done
+  ${CC:-cc} -O2 -shared -fPIC -Wl,-soname,libopenblas.so.0 -o "$TREE/lib/libopenblas.so.0" \
+    "$HERE/openblas_shim.c" -L"$NETLIB_DIR/lib" -Wl,--no-as-needed -llapack -lcblas -lblas
+  echo "OpenBLAS replaced by netlib BLAS/LAPACK behind a libopenblas.so.0 shim"
 fi
 echo "raw tree: $(du -sm "$TREE" | cut -f1) MiB"
 strip --strip-unneeded "$TREE"/lib/*.so* "$TREE"/plugins/*/*.so* $(for b in $BINS $GDAL_TOOLS; do echo "$TREE/bin/$b"; done) 2>/dev/null || true

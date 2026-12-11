@@ -15,6 +15,7 @@ is 400,000 GB-s per month.
 """
 import argparse
 import json
+import math
 
 PRICE = 0.0000133334   # USD per GB-s, arm64
 FREE = 400_000         # GB-s per month
@@ -48,13 +49,21 @@ def rows_from(report, output_mpx):
 
 
 def fixed_steps(report):
-    """Billed GB-s of the non-tile steps (dem, mapproject, plan, mosaic)."""
+    """Billed GB-s and client wall seconds of the non-tile steps."""
     out = {}
     for s in report["steps"]:
         if s.get("mode") != "tile" and s.get("billing"):
             mem = float(s.get("memory_limit_mb") or 10240)
-            out[s["step"]] = s["billing"]["billed_ms"] / 1000 * mem / 1024
+            out[s["step"]] = (s["billing"]["billed_ms"] / 1000 * mem / 1024, s.get("client_wall_s", 0))
     return out
+
+
+def window_wall(report, tiles_wave_s):
+    """End-to-end wall for the window: dem, mapproject (parallel pair), plan,
+    the tile wave, mosaic; steps absent from a --skip run count as 0."""
+    w = {s["step"]: s.get("client_wall_s", 0) for s in report["steps"] if s.get("mode") != "tile"}
+    maps = max([v for k, v in w.items() if k.startswith("mapproject")] or [0])
+    return w.get("dem", 0) + maps + w.get("plan", 0) + tiles_wave_s + w.get("mosaic", 0)
 
 
 def main():
@@ -62,33 +71,49 @@ def main():
     ap.add_argument("reports", nargs="+")
     ap.add_argument("--output-mpx", type=float, default=4096 * 4096 / 1e6, help="output megapixels of the test window")
     ap.add_argument("--strip-gpx", type=float, default=36745 * 57947 / 1e9, help="output gigapixels of a full strip pair")
+    ap.add_argument("--concurrency", type=int, default=1000, help="account concurrency limit (tiles per wave)")
+    ap.add_argument("--plan-s", type=float, default=27, help="dem + plan wall for the strip-pair projection (per-tile strategy, measured)")
+    ap.add_argument("--mosaic-s", type=float, default=120, help="ASSUMED full-strip mosaic wall; not measured")
     a = ap.parse_args()
-    rows, fixed = [], {}
+    rows, fixed, walls = [], {}, {}
     for path in a.reports:
         r = json.load(open(path))
-        rows += rows_from(r, a.output_mpx)
+        new = rows_from(r, a.output_mpx)
+        for x in new:
+            x["window_wall_s"] = window_wall(r, x["wall_max_s"])
+        rows += new
         fixed[(r["strategy"], path)] = fixed_steps(r)
     rows.sort(key=lambda x: (x["tile"] or 0, x["memory_mb"]))
     strip_mpx = a.strip_gpx * 1000
     print(f"Test window: {a.output_mpx:.1f} Mpx of output. Strip pair projection: {strip_mpx:,.0f} Mpx "
           f"({a.strip_gpx:.2f} Gpx), tile stage only. Price ${PRICE:.10f}/GB-s (arm64), free tier {FREE:,} GB-s/month.\n")
-    print("| strategy | tile px | memory MB | vCPU | tiles | wall/tile mean (max) s | cores busy | peak RSS MB | window GB-s | window $ | GB-s per Mpx | strip pair $ | strip pairs free / month |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    print("| strategy | tile px | memory MB | vCPU | tiles | wall/tile mean (max) s | cores busy | peak RSS MB "
+          "| window GB-s | window $ | window wall | GB-s per Mpx | strip pair $ | strip pairs free / month | strip pair tiles | strip pair wall |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for x in rows:
         vcpu = x["memory_mb"] / 1769
         gpm = x["gb_s_per_mpx"]
-        strip_gbs = gpm * strip_mpx if gpm else None
-        print(f"| {x['strategy']} | {x['tile']} | {x['memory_mb']} | {vcpu:.1f} | {x['n']} | "
-              f"{x['wall_mean_s']:.0f} ({x['wall_max_s']:.0f}) | "
-              f"{x['cores']:.2f} | " if x["cores"] is not None else
-              f"| {x['strategy']} | {x['tile']} | {x['memory_mb']} | {vcpu:.1f} | {x['n']} | "
-              f"{x['wall_mean_s']:.0f} ({x['wall_max_s']:.0f}) | n/a | ", end="")
-        print(f"{x['rss_max_mb'] or 'n/a'} | {x['gb_s']:,.0f} | ${x['gb_s'] * PRICE:.3f} | {gpm:,.0f} | "
-              f"${strip_gbs * PRICE:,.2f} | {FREE / strip_gbs:.2f} |" if x["gb_s"] else "n/a | n/a | n/a | n/a | n/a |")
-    print("\nFixed steps (billed GB-s, this window; the strips mapprojection scales with strip size, the per-tile plan does not):")
+        cores = f"{x['cores']:.2f}" if x["cores"] is not None else "n/a"
+        head = (f"| {x['strategy']} | {x['tile']} | {x['memory_mb']} | {vcpu:.1f} | {x['n']} | "
+                f"{x['wall_mean_s']:.0f} ({x['wall_max_s']:.0f}) | {cores} | {x['rss_max_mb'] or 'n/a'} | ")
+        if not x["gb_s"]:
+            print(head + "n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |")
+            continue
+        strip_gbs = gpm * strip_mpx
+        n_strip_tiles = math.ceil(strip_mpx * 1e6 / (x["tile"] ** 2))
+        waves = math.ceil(n_strip_tiles / a.concurrency)
+        strip_wall = a.plan_s + waves * x["wall_max_s"] + a.mosaic_s
+        print(head + f"{x['gb_s']:,.0f} | ${x['gb_s'] * PRICE:.3f} | {x['window_wall_s']:.0f} s | {gpm:,.0f} | "
+              f"${strip_gbs * PRICE:,.2f} | {FREE / strip_gbs:.2f} | {n_strip_tiles:,} ({waves} wave{'s' if waves > 1 else ''}) | "
+              f"{strip_wall / 60:.1f} min |")
+    print(f"\nStrip pair wall = {a.plan_s:.0f} s dem+plan (per-tile strategy, measured) + waves x slowest tile "
+          f"(concurrency {a.concurrency}) + {a.mosaic_s:.0f} s mosaic (ASSUMED, not measured at strip scale). "
+          "Per-tile strategy tiles also mapproject their own windows: measured 2 x 4.4 s at 1024, 2 x 9 to 11 s at 2048, "
+          "not included in rows taken from strips-job sweeps.")
+    print("\nFixed steps for this window (billed GB-s, client wall s):")
     for (strategy, path), f in fixed.items():
         if f:
-            print(f"  {strategy:8s} {path}: " + ", ".join(f"{k} {v:,.0f}" for k, v in f.items()))
+            print(f"  {strategy:8s} {path.split('/')[-1]}: " + ", ".join(f"{k} {g:,.0f} GB-s / {w:.0f} s" for k, (g, w) in f.items()))
 
 
 if __name__ == "__main__":

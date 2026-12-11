@@ -133,8 +133,9 @@ def main():
         results["steps"].append(r)
         b = r.get("billing", {})
         extra = f", billed {b['billed_ms']/1000:.1f} s, max mem {b['max_memory_mb']:.0f} MB" if b else ""
+        cores = f", {r['cores_busy']} cores busy" if r.get("cores_busy") is not None else ""
         print(f"    {name}: handler {r.get('wall_s')} s, client {r['client_wall_s']} s, "
-              f"tools peak RSS {r.get('max_rss_mb')} MB{extra}", flush=True)
+              f"tools peak RSS {r.get('max_rss_mb')} MB{cores}{extra}", flush=True)
         return r
 
     if a.dem:

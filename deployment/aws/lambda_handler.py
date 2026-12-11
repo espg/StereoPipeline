@@ -230,6 +230,20 @@ def max_rss_mb():
     return resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024.0
 
 
+class CpuClock:
+    """CPU seconds consumed by the tools (children) since construction, and
+    the mean number of cores they kept busy over the wall time."""
+
+    def __init__(self):
+        r = resource.getrusage(resource.RUSAGE_CHILDREN)
+        self.cpu0, self.t0 = r.ru_utime + r.ru_stime, time.time()
+
+    def report(self):
+        r = resource.getrusage(resource.RUSAGE_CHILDREN)
+        cpu, wall = r.ru_utime + r.ru_stime - self.cpu0, time.time() - self.t0
+        return {"cpu_s": round(cpu, 1), "cores_busy": round(cpu / wall, 2) if wall else None}
+
+
 def fresh_workdir(name):
     """A clean work directory under /tmp; warm containers keep /tmp between invocations."""
     for d in glob.glob(os.path.join(TMP, "job-*")):
@@ -309,6 +323,7 @@ def mode_dem(event, context):
     work = fresh_workdir("dem")
     logfile = os.path.join(work, "dem.log")
     t0 = time.time()
+    clock = CpuClock()
     if event.get("footprint"):
         bbox = [float(v) for v in event["footprint"]]
     else:
@@ -366,7 +381,7 @@ def mode_dem(event, context):
     put(logfile, join(job, "logs", "dem.log"))
     return {"mode": "dem", "dem": dem_url, "footprint": bbox, "tiles": names,
             "bytes": os.path.getsize(out), "timings_s": timings,
-            "wall_s": round(time.time() - t0, 2), "max_rss_mb": round(max_rss_mb())}
+            "wall_s": round(time.time() - t0, 2), "max_rss_mb": round(max_rss_mb()), **clock.report()}
 
 
 # --------------------------------------------------------------------------
@@ -379,6 +394,7 @@ def mode_mapproject(event, context):
     logfile = os.path.join(work, f"mapproject_{which}.log")
     threads = n_threads(event, context)
     t0 = time.time()
+    clock = CpuClock()
     image = event[f"{which}_image"]
     cam = camera_local(event[f"{which}_camera"])
     dem = event.get("dem") or join(job, "dem.tif")
@@ -402,7 +418,7 @@ def mode_mapproject(event, context):
     put(logfile, join(job, "logs", f"mapproject_{which}.log"))
     return {"mode": "mapproject", "which": which, "output": url, "bytes": os.path.getsize(out),
             "threads": threads, "timings_s": timings, "wall_s": round(time.time() - t0, 2),
-            "max_rss_mb": round(max_rss_mb())}
+            "max_rss_mb": round(max_rss_mb()), **clock.report()}
 
 
 # --------------------------------------------------------------------------
@@ -416,6 +432,7 @@ def mode_plan(event, context):
     logfile = os.path.join(work, "plan.log")
     threads = n_threads(event, context)
     t0 = time.time()
+    clock = CpuClock()
     lcam, rcam = cameras_local(event, work)
     dem = event.get("dem") or join(job, "dem.tif")
     t_srs = event.get("t_srs", "EPSG:32616")
@@ -515,7 +532,7 @@ def mode_plan(event, context):
     put(logfile, join(job, "logs", "plan.log"))
     return {"mode": "plan", "strategy": strategy, "n_tiles": len(tiles), "plan": join(job, "plan.json"),
             "threads": threads, "timings_s": timings, "wall_s": round(time.time() - t0, 2),
-            "max_rss_mb": round(max_rss_mb())}
+            "max_rss_mb": round(max_rss_mb()), **clock.report()}
 
 
 # --------------------------------------------------------------------------
@@ -531,6 +548,7 @@ def mode_tile(event, context):
     logfile = os.path.join(work, "tile.log")
     threads = n_threads(event, context)
     t0 = time.time()
+    clock = CpuClock()
     timings = {}
     # Shared state: cameras, the two stats files and the tile list.
     cams = [camera_local(plan["left_camera"]), camera_local(plan["right_camera"])]
@@ -578,7 +596,7 @@ def mode_tile(event, context):
     result = {"mode": "tile", "index": index, "strategy": plan["strategy"], "tile": t,
               "tile_dir": os.path.basename(tdir), "output": out_prefix, "uploaded": uploaded,
               "threads": threads, "timings_s": timings, "wall_s": round(time.time() - t0, 2),
-              "max_rss_mb": round(max_rss_mb()), "tmp_free_mb": round(disk_free_mb(TMP))}
+              "max_rss_mb": round(max_rss_mb()), "tmp_free_mb": round(disk_free_mb(TMP)), **clock.report()}
     put_json(result, join(job, "results", f"tile-{index:04d}.json"))
     return result
 
@@ -593,6 +611,7 @@ def mode_mosaic(event, context):
     logfile = os.path.join(work, "mosaic.log")
     threads = n_threads(event, context)
     t0 = time.time()
+    clock = CpuClock()
     urls = sorted(u for u in list_files(join(job, "tiles")) if u.endswith(f"run-{product}.tif"))
     if not urls:
         raise RuntimeError(f"no tile products run-{product}.tif under {join(job, 'tiles')}")
@@ -611,7 +630,7 @@ def mode_mosaic(event, context):
     put(logfile, join(job, "logs", f"mosaic_{product}.log"))
     return {"mode": "mosaic", "product": product, "n_inputs": len(urls), "output": url,
             "bytes": os.path.getsize(out), "threads": threads, "timings_s": timings,
-            "wall_s": round(time.time() - t0, 2), "max_rss_mb": round(max_rss_mb())}
+            "wall_s": round(time.time() - t0, 2), "max_rss_mb": round(max_rss_mb()), **clock.report()}
 
 
 MODES = {"dem": mode_dem, "mapproject": mode_mapproject, "plan": mode_plan,

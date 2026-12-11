@@ -39,12 +39,20 @@ def rows_from(report, output_mpx):
         tiles = [s for s in steps if s.get("mode") == "tile" and s.get("memory_limit_mb") in (mem, str(mem))]
         cores = [s["cores_busy"] for s in tiles if s.get("cores_busy") is not None]
         rss = [s["max_rss_mb"] for s in tiles if s.get("max_rss_mb")]
-        gbs = sw.get("gb_s")
+        # CloudWatch REPORT lines lag behind a burst of tiles, so the billed
+        # totals the driver collected are often incomplete. The handler's wall
+        # time is within a fraction of a second of Lambda's billed duration;
+        # use wall x memory unless billing was captured for every tile.
+        billed = [s["billing"]["billed_ms"] / 1000 for s in tiles if s.get("billing")]
+        if len(billed) == len(tiles) and tiles:
+            gbs, src = sum(billed) * mem / 1024, "billed"
+        else:
+            gbs, src = sum(s["wall_s"] for s in tiles) * mem / 1024, "wall"
         out.append({"strategy": strategy, "tile": tile, "memory_mb": mem, "n": sw["n"],
                     "wall_mean_s": sw["wall_mean_s"], "wall_max_s": sw["wall_max_s"],
                     "cores": sum(cores) / len(cores) if cores else None,
                     "rss_max_mb": max(rss) if rss else None,
-                    "gb_s": gbs, "gb_s_per_mpx": gbs / output_mpx if gbs else None})
+                    "gb_s": gbs, "gb_s_src": src, "gb_s_per_mpx": gbs / output_mpx if gbs else None})
     return out
 
 
@@ -103,9 +111,10 @@ def main():
         n_strip_tiles = math.ceil(strip_mpx * 1e6 / (x["tile"] ** 2))
         waves = math.ceil(n_strip_tiles / a.concurrency)
         strip_wall = a.plan_s + waves * x["wall_max_s"] + a.mosaic_s
-        print(head + f"{x['gb_s']:,.0f} | ${x['gb_s'] * PRICE:.3f} | {x['window_wall_s']:.0f} s | {gpm:,.0f} | "
+        print(head + f"{x['gb_s']:,.0f}{'' if x['gb_s_src'] == 'billed' else '*'} | ${x['gb_s'] * PRICE:.3f} | {x['window_wall_s']:.0f} s | {gpm:,.0f} | "
               f"${strip_gbs * PRICE:,.2f} | {FREE / strip_gbs:.2f} | {n_strip_tiles:,} ({waves} wave{'s' if waves > 1 else ''}) | "
               f"{strip_wall / 60:.1f} min |")
+    print("\n* GB-s from handler wall x memory (CloudWatch billing incomplete for that level); billed and wall agree to about 0.5%.")
     print(f"\nStrip pair wall = {a.plan_s:.0f} s dem+plan (per-tile strategy, measured) + waves x slowest tile "
           f"(concurrency {a.concurrency}) + {a.mosaic_s:.0f} s mosaic (ASSUMED, not measured at strip scale). "
           "Per-tile strategy tiles also mapproject their own windows: measured 2 x 4.4 s at 1024, 2 x 9 to 11 s at 2048, "

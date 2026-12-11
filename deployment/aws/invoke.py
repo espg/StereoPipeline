@@ -11,10 +11,8 @@ cost of the two strategies and of different memory sizes can be compared.
 
 Examples
   # SpaceNet Atlanta test window, per-tile strategy, all 16 tiles
-  python3 invoke.py --job s3://my-asp-results/jobs/atl-pertile --strategy pertile \
-      --left s3://spacenet-dataset/AOIs/AOI_6_Atlanta/nadir13_catid_1030010002B7D800/PAN/AOI_6_Atlanta_Atlanta_nadir13_catid_1030010002B7D800_058332889010_01_assembly_PAN_cog.tif \
-      --left-cam s3://spacenet-dataset/.../AOI_6_Atlanta_Atlanta_nadir13_catid_1030010002B7D800_058332889010_01_assembly_PAN.XML \
-      --right ... --right-cam ... --projwin 740250 3719252 742298 3721300 --billing
+  python3 invoke.py --job s3://my-asp-results/jobs/atl-pertile --strategy pertile --billing
+  (the defaults are the SpaceNet Atlanta P003 strips under $ASP_INPUTS and the 4096 px test window)
 
   # same inputs, strips strategy, only tile 10, at three memory sizes
   python3 invoke.py ... --strategy strips --tiles 10 --memory 4096 6144 10240
@@ -31,11 +29,17 @@ import time
 import boto3
 from botocore.config import Config
 
-SPACENET = "s3://spacenet-dataset/AOIs/AOI_6_Atlanta"
-DEFAULT_LEFT = f"{SPACENET}/nadir13_catid_1030010002B7D800/PAN/AOI_6_Atlanta_Atlanta_nadir13_catid_1030010002B7D800_058332889010_01_assembly_PAN_cog.tif"
-DEFAULT_LEFT_CAM = f"{SPACENET}/nadir13_catid_1030010002B7D800/PAN/AOI_6_Atlanta_Atlanta_nadir13_catid_1030010002B7D800_058332889010_01_assembly_PAN.XML"
-DEFAULT_RIGHT = f"{SPACENET}/nadir10_catid_1030010003CAF100/PAN/AOI_6_Atlanta_Atlanta_nadir10_catid_1030010003CAF100_058332854010_01_assembly_PAN_cog.tif"
-DEFAULT_RIGHT_CAM = f"{SPACENET}/nadir10_catid_1030010003CAF100/PAN/AOI_6_Atlanta_Atlanta_nadir10_catid_1030010003CAF100_058332854010_01_assembly_PAN.XML"
+# The SpaceNet Atlanta WorldView-2 pair used throughout slim/NOTES.md: one
+# DigitalGlobe product part (P003) of each strip, with the XML that describes
+# exactly those pixels, copied into the job bucket. Do not point ASP at the
+# bucket's "assembly_PAN" files: they are mosaics of several parts
+# (36745 x 57947 px) distributed with the same per-part XML, so a camera model
+# built from that XML is several parts off for them.
+INPUTS = os.environ.get("ASP_INPUTS", "s3://asp-lambda-espg/inputs")
+DEFAULT_LEFT = f"{INPUTS}/left_P003.TIF"
+DEFAULT_LEFT_CAM = f"{INPUTS}/left_P003.XML"
+DEFAULT_RIGHT = f"{INPUTS}/right_P003.TIF"
+DEFAULT_RIGHT_CAM = f"{INPUTS}/right_P003.XML"
 
 
 def parse_args():

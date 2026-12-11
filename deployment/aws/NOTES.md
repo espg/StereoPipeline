@@ -89,3 +89,129 @@ Statistics (min max median nmad p2 p98), pertile coarse vs strips full:
 The normalization uses the robust columns (median, NMAD, percentiles), which
 agree to about 0.3%; min and max differ because the coarse sample misses the
 extremes.
+
+## First runs on the real service (2026-12-10/11)
+
+Stack `asp-lambda`, us-east-1, personal account; function `asp-stereo`,
+10,240 MB (6 vCPU), 10 GB /tmp, python3.13 arm64. Three things broke on the
+way to the first clean run, none of them in the handler logic:
+
+1. **libomp affinity assertion.** `mapproject_single` aborted at startup with
+   `OMP: Error #13: Assertion failure at kmp_affinity.cpp(3211)`. LLVM's
+   OpenMP runtime probes the CPU topology inside Lambda's Firecracker microVM
+   and fails; podman on the laptop exposes a normal topology, so the local
+   Lambda-image test never hit it. ASP only uses OpenMP in RANSAC, bundle
+   adjustment and the rig code, but `libomp.so` is linked by AspCore,
+   AspCamera, AspSessions, VwMath and conda's OpenCV, CHOLMOD and muparser,
+   so it initializes in every process. `KMP_AFFINITY=disabled` (template env
+   and handler default).
+2. **Third plain-filesystem existence check.** `StereoSession.cc` checked
+   the `--dem` path with `boost::filesystem::exists`; switched to
+   `asp::fileExists` (commit on `slim-build`, merged here).
+3. **SpaceNet "assembly" strips are not what their XML describes.** The
+   bucket's `AOIs/AOI_6_Atlanta/<catid>/PAN/*_assembly_PAN{,_cog}.tif` are
+   36745 x 57947 px mosaics of several DigitalGlobe product parts, but the
+   XML beside them is byte-identical (md5) to the P003 part's XML, which
+   describes 35180 x 13044 px. Mapprojecting the assembly with that camera
+   puts it several parts off: every tile correlated with a search range
+   starting near (340, 450) px and the DEMs came out 500 to 800 m wrong.
+   The P003 parts themselves are no longer at the public paths recorded in
+   `slim/NOTES.md`; the local copies were uploaded to
+   `s3://asp-lambda-espg/inputs/` and are the driver's defaults.
+
+### Per-tile strategy, P003 inputs, 16 tiles of 1024 px, padding 256
+
+| step | handler wall | billed | notes |
+|---|---|---|---|
+| dem | 5.8 s | 5.8 s | Copernicus tiles from eu-central-1, PROJ grid from the CDN |
+| plan | 21.0 s | 21.0 s | query-projection x2, coarse maps x2 of the striped raw TIFs over S3, stats |
+| 16 tiles, concurrent | 92 to 135 s each, 149 s wall | 1,926 s = 19,262 GB-s | mapproject windows 4.0 to 4.8 s per strip, stereo_tile 83 to 125 s |
+| mosaic | 7.4 s | 7.4 s | |
+
+Cold-start sandboxes report 1.7 to 2.3 GB max memory for a tile (warm ones
+re-used from the failed run report their earlier peak, up to 5.3 GB, which
+is a property of Lambda's REPORT line, not of this run). Tile 10's
+full-resolution search range: Min (-3, -15), 12 x 32 px.
+
+Against the master build's tiles (`run_master`): mean abs difference 2 to
+30 cm per tile, mosaic mean 12.6 cm, 98.46% valid vs 98.50%; isolated
+pixels differ by up to 27 m. The 16 tiles cost about $0.26 of compute at the
+arm64 rate, 4.8% of the monthly free tier.
+
+Compared with the laptop (same Lambda base image, 6 threads): the stereo
+stage takes about twice as long (118 s vs 62 s) and the window
+mapprojection three times (4.4 s vs 1.3 s, striped TIFF rows over S3), so
+a Lambda vCPU is roughly half a laptop core here.
+
+### Strips strategy, P003 inputs, 16 tiles of 1024 px, padding 256
+
+| step | handler wall | billed | notes |
+|---|---|---|---|
+| dem | 6.0 s | 6.0 s | |
+| mapproject left / right | 23.0 / 23.5 s | 46.4 s | 4096 px window at 0.5 m from the striped raw TIFs on S3 (8 s on the laptop), COG written |
+| plan | 6.0 s | 6.0 s | stereo_parse tile list + stats on the strips via /vsis3 |
+| 16 tiles, concurrent | 67 to 124 s each, 137 s wall | 1,585 s = 15,849 GB-s | windows read from the strips via /vsis3 |
+| mosaic | 6.8 s | 6.8 s | |
+
+Against the master tiles: mean abs difference 1 to 23 cm per tile, mosaic
+mean 5.8 cm, 98.53% valid. Not byte-identical (the laptop strips test was):
+the DEM is now the dem step's product, 3 mm from the workstation file.
+
+Per-tile vs strips at 1024: tiles 19,262 vs 15,849 GB-s (strips 18% less on
+the tile stage, plus 464 GB-s of strip mapprojection it needs first); DEM
+agreement with master equivalent (12.6 vs 5.8 cm mosaic mean). Per-tile has
+no serial step before the fan-out.
+
+### CPU utilization per stage (laptop, Lambda base image, 6 threads, tile 10)
+
+| stage | wall | user+sys | cores busy |
+|---|---|---|---|
+| stereo_pprc | 4.2 s | 10.3 s | 2.5 |
+| stereo_corr (MGM, one correlation block) | 55.1 s | 113.3 s | 2.1 |
+| stereo_blend | 0.3 s | 0.3 s | 0.9 |
+| stereo_rfne | 1.1 s | 1.0 s | 0.9 |
+| stereo_fltr | 1.7 s | 4.7 s | 2.8 |
+| stereo_tri | 4.0 s | 15.9 s | 3.9 |
+| point2dem | 3.0 s | 9.6 s | 3.2 |
+
+Correlation is 80% of the tile and keeps about two cores busy: with
+`asp_mgm` the whole padded tile is one correlation block
+(`--corr-tile-size` = tile + 2 x padding, ASP refuses smaller), and ASP's
+parallelism for SGM/MGM comes from processing several blocks, as
+`stereo_dist --processes` does with separate stereo_tile processes. So a
+10 GB function (6 vCPU) runs a tile on about 2.2 cores. Options: size the
+function near 4 GB (about 2.3 vCPU) and keep one tile per invocation, or
+keep 10 GB and run three tiles per invocation as concurrent subprocesses.
+Bigger tiles do not change the utilization. The handler now reports
+`cpu_s` and `cores_busy` per invocation (children's rusage).
+
+### 2048 px tiles, padding 256 (4 tiles for the window), 10,240 MB
+
+| strategy | tiles | tile stage billed | mosaic vs master | notes |
+|---|---|---|---|---|
+| strips | 175 to 253 s each, 266 s wall | 928 s = 9,284 GB-s | mean 19 cm, max 21 m, 98.27% valid | plus 2 x 23 s strip mapprojection |
+| pertile | 220 to 322 s each | 1,184 s = 11,840 GB-s | mean 24 cm, max 24 m, 98.17% valid | window mapprojection 9 to 11 s per strip per tile |
+
+Against 1024 px tiles (16 tiles, strips): 9,284 vs 15,849 GB-s, 41% less for
+the same window, as the padding overhead ratio predicts (1.56 vs 2.25).
+Peak memory 2.5 to 3.5 GB per tile. 2048/256 is now the default.
+
+4096 px tiles were not run: about 8 GB and roughly 800 s per tile by the
+measured scaling (0.3 GB and about 37 s per Mpx of padded tile on top of a
+fixed part), too close to the 900 s ceiling, and the required memory forces
+paying for vCPUs MGM does not use.
+
+### Driver: synchronous invocations lose responses past about five minutes
+
+Three of the four 2048 per-tile invocations completed on the service (321 s,
+results written to S3) but the synchronous `lambda:Invoke` call never got
+the response; the idle HTTPS connection was dropped on the way and botocore
+waited out its 920 s read timeout. Tiles are now invoked asynchronously
+(`InvocationType=Event`, retries pinned to 0 in the stack) and the driver
+polls S3 for the result JSON the handler writes, zagg's pattern.
+
+### Budget
+
+After the 1024 and 2048 runs of both strategies and the mis-registered
+first run: 103 invocations, 96,888 GB-s, 24.2% of the monthly free tier,
+$1.29 at the arm64 rate if it were billed.

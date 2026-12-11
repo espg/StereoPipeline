@@ -68,6 +68,7 @@ def parse_args():
     p.add_argument("--skip", nargs="*", default=[], choices=["dem", "mapproject", "plan", "tiles", "mosaic"],
                    help="steps to skip (their outputs must already exist under --job)")
     p.add_argument("--billing", action="store_true", help="fetch billed duration / max memory from CloudWatch Logs")
+    p.add_argument("--sync", action="store_true", help="synchronous tile invocations (responses can be lost past ~5 min)")
     p.add_argument("--report", help="write all results as JSON here")
     return p.parse_args()
 
@@ -88,6 +89,33 @@ class Fn:
             raise RuntimeError(f"{event.get('mode')} failed: {json.dumps(body)[:2000]}")
         body["client_wall_s"] = round(wall, 2)
         return body
+
+    def invoke_async(self, event, result_url, timeout_s=950, poll_s=10):
+        """Fire-and-forget invocation, then poll S3 for the result JSON the
+        handler writes. Synchronous invocations that run longer than about
+        five minutes have their idle HTTPS connection dropped by NATs on the
+        way, so the response never arrives even though the function finished."""
+        s3 = boto3.client("s3", region_name=self.lam.meta.region_name)
+        b, k = result_url[5:].split("/", 1)
+        try:
+            s3.delete_object(Bucket=b, Key=k)  # stale result from a previous run
+        except Exception:
+            pass
+        t0 = time.time()
+        r = self.lam.invoke(FunctionName=self.name, InvocationType="Event", Payload=json.dumps(event).encode())
+        if r["StatusCode"] != 202:
+            raise RuntimeError(f"async invoke of {event.get('mode')} returned {r['StatusCode']}")
+        while time.time() - t0 < timeout_s:
+            time.sleep(poll_s)
+            try:
+                body = json.loads(s3.get_object(Bucket=b, Key=k)["Body"].read())
+            except s3.exceptions.NoSuchKey:
+                continue
+            if body.get("error"):
+                raise RuntimeError(f"{event.get('mode')} failed: {body['error'][:2000]}")
+            body["client_wall_s"] = round(time.time() - t0, 2)
+            return body
+        raise RuntimeError(f"{event.get('mode')} {event.get('index', '')}: no result at {result_url} after {timeout_s} s")
 
     def memory(self):
         return self.lam.get_function_configuration(FunctionName=self.name)["MemorySize"]
@@ -124,9 +152,9 @@ def main():
     if a.threads:
         common["threads"] = a.threads
 
-    def step(name, event):
+    def step(name, event, result_url=None):
         print(f"--> {name}", flush=True)
-        r = fn.invoke(event)
+        r = fn.invoke_async(event, result_url) if (result_url and not a.sync) else fn.invoke(event)
         if a.billing and r.get("request_id"):
             r["billing"] = fn.report(r["request_id"])
         r["step"] = name
@@ -171,7 +199,8 @@ def main():
                 t0 = time.time()
                 with cf.ThreadPoolExecutor(a.concurrency) as ex:
                     futs = {ex.submit(step, f"tile_{i:04d}@{mem or 'cfg'}", {"mode": "tile", "job": a.job, "index": i,
-                                                                            **({"threads": a.threads} if a.threads else {})}): i for i in tiles}
+                                                                            **({"threads": a.threads} if a.threads else {})},
+                                      f"{a.job.rstrip('/')}/results/tile-{i:04d}.json"): i for i in tiles}
                     done = [f.result() for f in cf.as_completed(futs)]
                 walls = [d["wall_s"] for d in done]
                 bill = [d["billing"]["billed_ms"] / 1000 for d in done if d.get("billing")]

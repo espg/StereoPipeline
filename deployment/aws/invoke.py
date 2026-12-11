@@ -105,17 +105,41 @@ class Fn:
         r = self.lam.invoke(FunctionName=self.name, InvocationType="Event", Payload=json.dumps(event).encode())
         if r["StatusCode"] != 202:
             raise RuntimeError(f"async invoke of {event.get('mode')} returned {r['StatusCode']}")
+        rid = r["ResponseMetadata"]["RequestId"]  # same id the function logs
+        last_log_check = t0
         while time.time() - t0 < timeout_s:
             time.sleep(poll_s)
             try:
                 body = json.loads(s3.get_object(Bucket=b, Key=k)["Body"].read())
             except s3.exceptions.NoSuchKey:
+                # No result yet. A function killed by Lambda (out of memory,
+                # timeout) writes none, so look for its REPORT line.
+                if time.time() - last_log_check > 30:
+                    last_log_check = time.time()
+                    ended = self.ended_without_result(rid, t0)
+                    if ended:
+                        raise RuntimeError(f"{event.get('mode')} {event.get('index', '')} ended without a result: {ended}")
                 continue
             if body.get("error"):
                 raise RuntimeError(f"{event.get('mode')} failed: {body['error'][:2000]}")
             body["client_wall_s"] = round(time.time() - t0, 2)
             return body
         raise RuntimeError(f"{event.get('mode')} {event.get('index', '')}: no result at {result_url} after {timeout_s} s")
+
+    def ended_without_result(self, request_id, since):
+        """The REPORT line and any runtime error for a request, or None if still running."""
+        group = f"/aws/lambda/{self.name}"
+        try:
+            ev = self.logs.filter_log_events(logGroupName=group, startTime=int((since - 60) * 1000),
+                                             filterPattern=f'"{request_id}" ?REPORT ?"Runtime exited" ?"Task timed out" ?OutOfMemory')
+        except Exception:
+            return None
+        msgs = [e["message"].strip() for e in ev.get("events", [])]
+        if not any(m.startswith("REPORT") for m in msgs):
+            return None
+        errs = [m for m in msgs if not m.startswith("REPORT")]
+        rep = next(m for m in msgs if m.startswith("REPORT"))
+        return (errs[0][:300] + " | " if errs else "") + rep.replace("\t", " ")[:300]
 
     def memory(self):
         return self.lam.get_function_configuration(FunctionName=self.name)["MemorySize"]

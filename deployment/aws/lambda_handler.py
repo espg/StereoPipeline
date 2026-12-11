@@ -57,6 +57,8 @@ for _ca in ("/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/certs/ca-certificates.
         os.environ.setdefault("SSL_CERT_FILE", _ca)
         break
 os.environ.setdefault("HOME", TMP)
+# libomp aborts probing the CPU topology in Lambda's microVM without this.
+os.environ.setdefault("KMP_AFFINITY", "disabled")
 os.environ.setdefault("PROJ_USER_WRITABLE_DIRECTORY", os.path.join(TMP, "proj"))
 os.environ.setdefault("GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR")
 os.environ.setdefault("CPL_VSIL_CURL_CHUNK_SIZE", "1048576")

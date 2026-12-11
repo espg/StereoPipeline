@@ -241,6 +241,10 @@ Resources:
           # This is Amazon Linux 2023's bundle.
           CURL_CA_BUNDLE: /etc/pki/tls/certs/ca-bundle.crt
           SSL_CERT_FILE: /etc/pki/tls/certs/ca-bundle.crt
+          # LLVM's OpenMP runtime (libomp, used by ASP's tools) asserts in
+          # kmp_affinity.cpp when it probes the CPU topology inside Lambda's
+          # Firecracker microVM; affinity is meaningless there anyway.
+          KMP_AFFINITY: disabled
       Code:
         S3Bucket: !Ref ArtifactBucket
         S3Key: !Ref FunctionS3Key

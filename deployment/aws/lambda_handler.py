@@ -597,7 +597,6 @@ def mode_tile(event, context):
               "tile_dir": os.path.basename(tdir), "output": out_prefix, "uploaded": uploaded,
               "threads": threads, "timings_s": timings, "wall_s": round(time.time() - t0, 2),
               "max_rss_mb": round(max_rss_mb()), "tmp_free_mb": round(disk_free_mb(TMP)), **clock.report()}
-    put_json(result, join(job, "results", f"tile-{index:04d}.json"))
     return result
 
 
@@ -637,15 +636,36 @@ MODES = {"dem": mode_dem, "mapproject": mode_mapproject, "plan": mode_plan,
          "tile": mode_tile, "mosaic": mode_mosaic}
 
 
+def result_url(event):
+    """Where this invocation's result JSON goes: <job>/results/<mode>[-<which|index>].json.
+    The driver polls it for asynchronous invocations, so a failure is written
+    there too (with an "error" field) rather than only raised."""
+    mode = event.get("mode")
+    tag = event.get("which") if mode == "mapproject" else event.get("index") if mode == "tile" else None
+    name = f"{mode}-{int(tag):04d}" if mode == "tile" else f"{mode}-{tag}" if tag else mode
+    return join(event["job"], "results", name + ".json")
+
+
 def handler(event, context=None):
     mode = event.get("mode")
     if mode not in MODES:
         raise ValueError(f"event.mode must be one of {sorted(MODES)}, got {mode!r}")
     log(f"mode={mode} job={event.get('job')} memory={getattr(context, 'memory_limit_in_mb', '?')} MB "
         f"request={getattr(context, 'aws_request_id', '-')}")
-    result = MODES[mode](event, context)
-    result["memory_limit_mb"] = getattr(context, "memory_limit_in_mb", None)
-    result["request_id"] = getattr(context, "aws_request_id", None)
+    meta = {"memory_limit_mb": getattr(context, "memory_limit_in_mb", None),
+            "request_id": getattr(context, "aws_request_id", None)}
+    try:
+        result = MODES[mode](event, context)
+    except Exception as e:
+        err = {"mode": mode, "error": f"{type(e).__name__}: {e}", **meta}
+        if event.get("job"):
+            try:
+                put_json(err, result_url(event))
+            except Exception as e2:
+                log(f"could not write the error result: {e2}")
+        raise
+    result.update(meta)
+    put_json(result, result_url(event))
     log(json.dumps(result, sort_keys=True))
     return result
 

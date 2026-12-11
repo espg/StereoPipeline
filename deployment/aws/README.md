@@ -73,7 +73,7 @@ python3 deployment/aws/invoke.py --job s3://my-asp-results/jobs/atl-strips \
 ```
 
 The defaults are the SpaceNet Atlanta WorldView-2 pair and the 4096 px test
-window used throughout `slim/NOTES.md` (16 tiles of 1024 px, 256 px padding).
+window used throughout `slim/NOTES.md` (4 tiles of 2048 px with 256 px padding; `--tile-size 1024` gives the 16-tile layout of the comparisons).
 `--billing` adds Lambda's billed duration and max memory from CloudWatch Logs
 to every step; `--memory` repeats the tile step at each size and restores the
 original setting.

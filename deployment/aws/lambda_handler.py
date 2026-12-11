@@ -420,8 +420,8 @@ def mode_plan(event, context):
     dem = event.get("dem") or join(job, "dem.tif")
     t_srs = event.get("t_srs", "EPSG:32616")
     tr = float(event.get("tr", 0.5))
-    T = int(event.get("tile_size", 1024))
-    P = int(event.get("tile_padding", 256))
+    T = int(event.get("tile_size", 2048))    # stereo_dist's defaults; padding
+    P = int(event.get("tile_padding", 256))  # must cover the residual disparity
     stereo_options = event.get("stereo_options") or default_stereo_options(T, P)
     projwin = event.get("projwin")
     timings = {}

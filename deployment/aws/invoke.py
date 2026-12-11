@@ -57,7 +57,7 @@ def parse_args():
     p.add_argument("--tr", type=float, default=0.5)
     p.add_argument("--projwin", type=float, nargs=4, metavar=("XMIN", "YMIN", "XMAX", "YMAX"),
                    default=[740250, 3719252, 742298, 3721300], help="output window in t_srs; the default is the 4096 px test window")
-    p.add_argument("--tile-size", type=int, default=1024)
+    p.add_argument("--tile-size", type=int, default=2048, help="stereo_dist's default; 1024 was used for the 16-tile comparisons")
     p.add_argument("--padding", type=int, default=256)
     p.add_argument("--point2dem-options", default="--tr 1.0")
     p.add_argument("--stereo-options", nargs="*", help="override the default asp_mgm options")

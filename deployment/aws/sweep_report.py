@@ -36,7 +36,12 @@ def rows_from(report, output_mpx):
     out = []
     for sw in report.get("sweeps", []):
         mem = sw["memory_mb"]
-        tiles = [s for s in steps if s.get("mode") == "tile" and s.get("memory_limit_mb") in (mem, str(mem))]
+        # Tiles of this level: the driver names them tile_NNNN@<memory>; fall
+        # back to the memory the handler reported (absent in older result files).
+        def level_of(st):
+            tag = st.get("step", "").rsplit("@", 1)[-1]
+            return int(tag) if tag.isdigit() else st.get("memory_limit_mb")
+        tiles = [s for s in steps if s.get("mode") == "tile" and str(level_of(s)) == str(mem)]
         cores = [s["cores_busy"] for s in tiles if s.get("cores_busy") is not None]
         rss = [s["max_rss_mb"] for s in tiles if s.get("max_rss_mb")]
         # CloudWatch REPORT lines lag behind a burst of tiles, so the billed

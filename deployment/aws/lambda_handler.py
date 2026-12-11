@@ -33,6 +33,7 @@ Only the standard library and boto3 (provided by the Lambda runtime) are
 used; the ASP tools come from the two layers under /opt.
 """
 import glob
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -614,15 +615,18 @@ def mode_mosaic(event, context):
     urls = sorted(u for u in list_files(join(job, "tiles")) if u.endswith(f"run-{product}.tif"))
     if not urls:
         raise RuntimeError(f"no tile products run-{product}.tif under {join(job, 'tiles')}")
-    local = []
-    for u in urls:
-        tile = u.rstrip("/").split("/")[-2]
-        local.append(fetch(u, os.path.join(work, "in", f"{tile}-{product}.tif")))
+    # Pull the tile products in parallel: a strip pair has about 500 of them
+    # and a serial fetch would spend minutes of the 900 s budget on downloads.
+    s3()  # create the shared boto3 client before the threads race for it
+    def dest(u):
+        return os.path.join(work, "in", f"{u.rstrip('/').split('/')[-2]}-{product}.tif")
+    with ThreadPoolExecutor(max_workers=int(event.get("fetch_workers", 16))) as pool:
+        local = list(pool.map(lambda u: fetch(u, dest(u)), urls))
+    timings = {"fetch": round(time.time() - t0, 2)}
     lst = os.path.join(work, "dem_list.txt")
     with open(lst, "w") as f:
         f.write("\n".join(local) + "\n")
     out = os.path.join(work, f"run-{product}.tif")
-    timings = {}
     timings["dem_mosaic"], _ = run([tool("dem_mosaic"), "--threads", threads, "--dem-list", lst, "-o", out] +
                                    event.get("dem_mosaic_options", []), cwd=work, logfile=logfile)
     url = put(out, join(job, "mosaic", f"run-{product}.tif"))

@@ -35,16 +35,6 @@
 #include <ceres/ceres.h>
 #include <gflags/gflags.h>
 #include <glog/logging.h>
-// Get rid of warning beyond our control
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#pragma GCC diagnostic ignored "-Wunused-function"
-#pragma GCC diagnostic push
-#include <OpenMVG/projection.hpp>
-#include <OpenMVG/triangulation_nview.hpp>
-#include <OpenMVG/numeric.h>
-#include <OpenMVG/tracks.hpp>
-#pragma GCC diagnostic pop
-
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 #include <opencv2/features2d/features2d.hpp>

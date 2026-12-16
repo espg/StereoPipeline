@@ -359,8 +359,10 @@ if (NOT CORE_ASP_ONLY AND NOT ASP_STEREO_ONLY)
   find_external_library(TEXRECON ${ASP_DEPS_DIR} "" "texture_reconstruction" REQUIRED)
 endif()
 
-# Prioratize including files from the local code base and VW
+# Prioritize the local code base, then the generated config headers, then VW.
+# VW may be installed where ASP installs, with older copies of these headers.
 include_directories(BEFORE ${VISIONWORKBENCH_INCLUDE_DIR})
+include_directories(BEFORE ${CMAKE_BINARY_DIR}/src)
 include_directories(BEFORE ../)
 
 # Now that we have found all our external dependencies, generate a config.h file
@@ -404,11 +406,6 @@ get_all_source_files("PclIO" ASP_PCLIO_SRC_FILES)
 get_all_source_files( "PclIO/tests" ASP_PCLIO_TEST_FILES)
 set(ASP_PCLIO_LIB_DEPENDENCIES ${VISIONWORKBENCH_LIBRARIES} AspCore)
 
-# ASP OpenMVG
-get_all_source_files( "OpenMVG" ASP_OPENMVG_SRC_FILES)
-get_all_source_files( "OpenMVG/tests" ASP_OPENMVG_TEST_FILES)
-set(ASP_OPENMVG_LIB_DEPENDENCIES "")
-
 # ASP Rig
 get_all_source_files("Rig" ASP_RIG_SRC_FILES)
 get_all_source_files("Rig/tests" ASP_RIG_TEST_FILES)
@@ -417,7 +414,7 @@ if (CORE_ASP_ONLY OR ASP_STEREO_ONLY)
   # uses TextureProcessing and is needed only by rig_calibrator.
   list(FILTER ASP_RIG_SRC_FILES EXCLUDE REGEX "TextureProcessing|RigOptimizer")
 endif()
-set(ASP_RIG_LIB_DEPENDENCIES AspCore AspOpenMvg AspPclIO tbb ${OPENCV_LIBRARIES}
+set(ASP_RIG_LIB_DEPENDENCIES AspCore AspPclIO tbb ${OPENCV_LIBRARIES}
     ${SOLVER_LIBRARIES} ${MVE_LIBRARIES} ${RAYINT_LIBRARIES} ${TEXRECON_LIBRARIES})
 
 # ASP Camera
@@ -467,6 +464,7 @@ set(ASP_SESSIONS_LIB_DEPENDENCIES AspCore AspCamera)
 # Add all of the library subdirectories
 
 add_subdirectory(Core)
+add_dependencies(AspCore asp_date_config)
 if (USE_ISIS)
     add_subdirectory(IsisIO)
 endif()
@@ -476,7 +474,6 @@ if (NOT CORE_ASP_ONLY AND NOT ASP_STEREO_ONLY)
 endif()
 
 add_subdirectory(Rig)
-add_subdirectory(OpenMVG)
 add_subdirectory(Camera)
 
 add_subdirectory(Sessions)

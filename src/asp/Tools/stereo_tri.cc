@@ -769,7 +769,7 @@ void stereo_triangulation(std::string const& output_prefix,
 
     std::vector<DispImageType> disparity_maps;
     disparity_maps.push_back
-      (opt.session->pre_pointcloud_hook(opt.out_prefix+"-F.tif"));
+      (opt.session->pre_pointcloud_hook(opt.in_prefix+"-F.tif"));
 
     bool do_disp_or_matches_work
       = (stereo_settings().unalign_disparity                        ||
@@ -905,7 +905,7 @@ void stereo_triangulation(std::string const& output_prefix,
     // Compute the point cloud center, unless done by now
     Vector3 cloud_center = Vector3();
     if (!stereo_settings().save_double_precision_point_cloud) {
-      std::string cloud_center_file = output_prefix + "-PC-center.txt";
+      std::string cloud_center_file = opt.in_prefix + "-PC-center.txt";
       if (!read_point(cloud_center_file, cloud_center) || crop_left || crop_right) {
         if (!stereo_settings().skip_point_cloud_center_comp) {
           vw::Stopwatch sw;
@@ -981,7 +981,7 @@ int main(int argc, char* argv[]) {
                          verbose, output_prefix, opt);
 
     // There is a single stereo pair. The filtered disparity must exist.
-    if (!fs::exists(opt.out_prefix+"-F.tif"))
+    if (!fs::exists(opt.in_prefix+"-F.tif"))
       vw_throw(ArgumentErr() << "No valid F.tif file found.\n");
 
     // Triangulation uses small tiles.

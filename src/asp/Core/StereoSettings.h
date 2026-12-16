@@ -32,7 +32,7 @@ namespace asp {
   struct ASPGlobalOptions: vw::GdalWriteOptions {
     // Input
     std::string in_file1, in_file2, cam_file1, cam_file2, input_dem,
-    extra_argument1, extra_argument2, extra_argument3;
+    extra_argument1, extra_argument2, extra_argument3, in_prefix;
 
     // Settings
     std::string stereo_session, stereo_default_filename;
@@ -126,7 +126,9 @@ namespace asp {
     bool allow_different_mapproject_gsd;
     bool allow_different_gsd_in_correlator_mode;
     vw::Vector2 ortho_heights;
+    std::string input_prefix_override; // read pair-level inputs from this prefix
     std::string output_prefix_override; // override the output prefix with this 
+    bool skip_tile_logs; // do not write log files for per-tile runs
     std::string flann_method; // The method to use for FLANN matching
 
     bool accept_provided_mapproj_dem;

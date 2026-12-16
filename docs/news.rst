@@ -125,6 +125,10 @@ parallel_stereo (:numref:`parallel_stereo`):
   * Fixed a cleanup-only run (``--entry-point 6``) leaving tile subdirectories
     on disk when the job size or build differed from the original run
     (:numref:`entrypoints`).
+  * Reduced the number of symlinks used to help with file count bloat.
+  * Added the option ``--skip-tile-logs``, to not write the per-tile log and
+    resource usage files (:numref:`ps_options`).
+
 
 jitter_solve (:numref:`jitter_solve`):
   * Added ``--gcp-robust-threshold``, to apply a robust cost function to the
@@ -143,6 +147,23 @@ jitter_solve (:numref:`jitter_solve`):
     (:numref:`ba_gcp_report`).
   * Added the option ``--fixed-image-list``.
   * Added orbital constraints for linescan cameras (:numref:`jitter_orbit`).
+  * Added ``--orbit-along-track-uncertainty``, to also constrain the camera
+    positions along the orbit, with one offset per camera and one stretch rate
+    per orbital group (:numref:`jitter_orbit`).
+  * Added ``--orbit-curve-uncertainty``, to keep the orbit curve of each orbital
+    group near its initial fit (:numref:`jitter_orbit`).
+  * Added ``--orbit-continuity-uncertainty``, to keep consecutive cameras of an
+    orbital group in agreement where their times overlap (:numref:`jitter_orbit`).
+  * Orbital groups can be used with a rig. The images whose cameras follow the
+    rig are left out of them (:numref:`jitter_orbit`).
+  * With a rig, a linescan image may span the times of several consecutive
+    reference-sensor images. The one covering each time is used
+    (:numref:`jitter_rig`).
+  * With a rig, a linescan image not covered in time by the reference sensor is
+    solved for without the rig constraint. Added ``--bracket-len``
+    (:numref:`jitter_rig`).
+  * Added an example of modeling ASTER as a rig, for 20 consecutive scenes
+    (:numref:`aster_rig`).
   * Added ``--heights-from-dem-list``, to constrain the triangulated points
     against several sites.
   * The ``--anchor-weight`` option is deprecated in favor of
@@ -175,6 +196,8 @@ sfs_blend (:numref:`sfs_blend`):
 point2dem (:numref:`point2dem`):
   * Fixed a bug that could produce an enormous output DEM extent (and a
     "size too large" error) when reading a projected TIF or PCD point cloud.
+  * Fixed inconsistent DEM values near tile boundaries when using the default
+    search radius on fine output grids (contributed by Johnny Kao).
 
 point2las (:numref:`point2las`):
   * Sped up by about 3x for large point clouds, via multithreading and other
@@ -188,6 +211,10 @@ image_align (:numref:`image_align`):
     disparity difference, used to populate the GeoPackage ``sigma`` column with a
     per-match uncertainty (:numref:`correlation_uncertainty`).
 
+aster2asp (:numref:`aster2asp`):
+  * Record the observation time of each satellite position, so the CSM model
+    uses the true acquisition time of each image line.
+
 cam_gen (:numref:`cam_gen`):
   * Added ``--csm-refit-distortion`` to refit the lens distortion of a frame
     camera, stored as a CSM camera or an ISIS cube, to a chosen type
@@ -200,6 +227,11 @@ cam_gen (:numref:`cam_gen`):
   * Added ``--linescan-crop`` to crop a linescan camera to a range of lines, and
     remove the positions and orientations not needed for these lines
     (:numref:`cam_gen_linescan_crop`).
+  * Added ``--linescan-intrinsics-from``, to give a linescan camera the intrinsics
+    of another camera of the same sensor (:numref:`cam_gen_linescan_intrinsics`).
+  * Added ``--optical-bar-preset``, to write the design motion of a KH-9, KH-4B,
+    or KH-4A optical bar camera. The optical center of such a camera can be set
+    (:numref:`cam_gen_opticalbar`).
 
 sparse_disp (:numref:`sparse_disp`):
   * Added the ability to produce subpixel-level match files (parabola subpixel)
@@ -240,6 +272,10 @@ dem_mosaic (:numref:`dem_mosaic`):
   * Improved ``dem_mosaic`` priority blending in tricky situations with holes
     and clip boundaries (:numref:`dem_mosaic`). The ``--no-border-blend`` option
     was removed, as no longer needed.
+  * With ``--gdal-tap``, the output bounds equal the ``--t_projwin`` extent.
+    Before, a row and a column were added at the upper left.
+  * Fixed a failure when reprojecting with ``--t_srs`` and ``--tr`` from a
+    projected input, such as UTM, to longitude-latitude.
 
 hiedr2mosaic (:numref:`hiedr2mosaic`):
   * Fixed a crash in the mosaic step when a HiRISE observation is missing a CCD.
@@ -281,7 +317,19 @@ mapproject (:numref:`mapproject`):
   * Multi-band images (such as 4-band multispectral) are mapprojected correctly
     (:numref:`mapproj_multiband`).
 
+rig_calibrator (:numref:`rig_calibrator`):
+  * Build the tracks of feature matches with the same logic as the control
+    network of ``bundle_adjust``. Also for ``sfm_merge``. This finds more
+    observations and a better transform between merged maps.
+  * Keep only one-to-one matches for each image pair. A feature matched to
+    several others is ambiguous.
+
 Misc:
+  * Rasters with ``AREA_OR_POINT=Point`` in the GeoTIFF header, such as the
+    Copernicus DEM, are now read and written where GDAL places them. Before,
+    ASP put them half a pixel up and to the left of that. The same holds for
+    the outputs of ``dem_mosaic``, ``mapproject``, and ``point2dem`` with
+    ``--gdal-tap``, when their input has this tag.
   * The ``hillshade`` tool, and the hillshaded and colorized-hillshaded views in
     ``stereo_gui``, now compute the surface normal with Horn's method, as in
     ``gdaldem`` (:numref:`hillshade_algorithm`). This replaces a one-sided
@@ -299,9 +347,15 @@ Misc:
   * The reader for DigitalGlobe/WorldView camera XML now handles the new
     namespaced Vantor/Maxar ISD metadata, with ``lv1b:`` and ``isdc:`` tag
     prefixes (:numref:`dg_tutorial`).
-  * ``pc_align``, ``n_align``, and ``point2dem`` now accept GDAL virtual file
-    system paths, such as ``/vsicurl/``, ``/vsizip/``, etc., so a cloud or DEM
-    can be read without fully fetching or extracting it (:numref:`pc_align`).
+  * ``pc_align``, ``n_align``, ``point2dem``, ``stereo``, and
+    ``parallel_stereo`` now accept GDAL virtual file system paths, such as
+    ``/vsicurl/``, ``/vsis3/``, ``/vsizip/``, etc., so an input image, cloud, or
+    DEM can be read without fully fetching or extracting it
+    (:numref:`vsi_paths`).
+  * ASP no longer depends on PCL directly. It writes the ``.pcd`` and ``.ply``
+    files of ``pc_filter`` and ``rig_calibrator`` itself, with the same
+    output as before. A build with ``USE_ISIS=OFF`` works again, and the
+    ``ASP_STEREO_ONLY`` CMake option builds only the stereo tools.
   * Removed the built-in multiview mode of ``stereo`` and ``parallel_stereo``
     (passing more than two images at once). Use ``multi_stereo`` instead
     (:numref:`multi_stereo`).

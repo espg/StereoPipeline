@@ -250,9 +250,15 @@ PreProcessingDescription::PreProcessingDescription():
       "It is assumed that the left and right input images have been mapprojected onto "
       "surfaces with the provided heights above a datum. The datum is read from the "
       "image geoheaders.")
+    ("input-prefix-override",
+     po::value(&global.input_prefix_override)->default_value(""),
+      "Manually specify a different folder for input files. Needed during parallel stereo.")
     ("output-prefix-override",
      po::value(&global.output_prefix_override)->default_value(""),
       "Override the output prefix with this value. Needed during parallel stereo.")
+    ("skip-tile-logs",
+     po::bool_switch(&global.skip_tile_logs)->default_value(false)->implicit_value(true),
+      "Do not write log files for per-tile runs. Set by parallel_stereo.")
 
     // For bathymetry correction
     ("left-bathy-mask", po::value(&global.left_bathy_mask),

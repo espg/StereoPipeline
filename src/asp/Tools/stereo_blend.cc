@@ -200,7 +200,7 @@ void check_size(BBox2i const& bbox, std::string const& image_file) {
 void fill_blend_options(ASPGlobalOptions const& opt, std::string const& in_file,
                         BlendOptions & blend_opt) {
 
-  std::string left_image = opt.out_prefix + "-L.tif";
+  std::string left_image = opt.in_prefix + "-L.tif";
   Vector2i full_image_size = file_image_size(left_image);
   blend_opt.full_box = BBox2i(0, 0, full_image_size.x(), full_image_size.y());
   blend_opt.pad_size = stereo_settings().sgm_collar_size;
@@ -218,7 +218,7 @@ void fill_blend_options(ASPGlobalOptions const& opt, std::string const& in_file,
   // dirs that parallel_stereo made.
   std::vector<std::string> folder_list;
   std::string dir;
-  std::string dirList = opt.out_prefix + "-dirList.txt";
+  std::string dirList = opt.in_prefix + "-dirList.txt";
   std::ifstream ifs(dirList.c_str());
   while (ifs >> dir)
     folder_list.push_back(dir);
@@ -462,7 +462,7 @@ void stereo_blending(ASPGlobalOptions const& opt, std::string const& in_file,
   // images are small enough to load entirely into memory.
 
   vw::GeoReference left_georef;
-  std::string left_image = opt.out_prefix + "-L.tif";
+  std::string left_image = opt.in_prefix + "-L.tif";
   bool   has_left_georef = read_georeference(left_georef, left_image);
   int num_channels       = 1;
   bool has_nodata        = false;

@@ -87,14 +87,35 @@ camera has the ``.json`` extension instead of ``.tsai``.
 
 See :numref:`cam_gen_validation` for how to validate the created cameras.
 
+.. _cam_gen_opticalbar:
+
 Optical bar cameras
 ^^^^^^^^^^^^^^^^^^^
 
 For creating optical bar cameras, the camera parameters must be passed in using
 the ``--sample-file`` option instead of specifying them all manually. Setting the
-focal length, optical center, pixel pitch, or distortion on the command line for
-an optical bar camera results in an error, as these are read from the sample
-file. An example is in :numref:`kh9`.
+focal length, pixel pitch, or distortion on the command line for an optical bar
+camera results in an error, as these are read from the sample file. An example
+is in :numref:`kh9`.
+
+The optical center is the image center, unless set with
+``--optical-center``, in the units of the pixel pitch.
+
+As of build 2026/12 (:numref:`release`), the option ``--optical-bar-preset``
+writes the design motion of a known system after the pose is fit. The values
+are ``kh9``, ``kh4b``, and ``kh4a``, and ``--optical-bar-camera``
+(``forward`` or ``aft``) must be set as well. The preset sets the focal length,
+in the units of the sample file, and the motion compensation factor, negative
+for the forward camera and positive for the aft one. The velocity has the
+length of the displacement over the scan, :math:`P c h / \cos^2(t)`, where
+:math:`P` is the imaged pan angle (image width times pixel pitch over the
+focal length), :math:`h` is the camera height above the datum, and :math:`c`
+and :math:`t` are 0.0154 and 10 degrees for KH-9, and 0.01321 and 15.23
+degrees for KH-4B. It is zero for KH-4A, as the design value is not known. The
+velocity points along the ground track, found from the direction of the scan
+axis and the rotation of the Earth. The fitted camera center becomes the one at
+mid-scan. The sample file must have a velocity line (``velocity = 0 0 0`` is
+fine).
 
 For fitting a CSM linescan camera to an Optical Bar camera, see
 :numref:`opticalbar2csm`.
@@ -364,6 +385,43 @@ This can be validated by mapprojecting (:numref:`mapproject`) the original
 image with the original camera, and the cropped image with the cropped camera,
 onto the same DEM and grid, and comparing the results (:numref:`geodiff`).
 
+.. _cam_gen_linescan_intrinsics:
+
+Shared intrinsics for linescan cameras
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Linescan cameras of the same sensor that were fit separately, such as ASTER
+cameras (:numref:`aster`), can end up with different intrinsics (focal length,
+detector origin, and lens distortion) whose differences are absorbed by the
+orientations. For example, a shift of the detector origin by some pixels is
+matched by a rotation about the flight direction. Such cameras then disagree in
+orientation at the same time, even if they image the ground equally well. This
+is an issue when they are tied together, as with a rig (:numref:`jitter_rig`).
+
+As of build 2026/12 (:numref:`release`), the intrinsics of a reference camera of
+the same sensor can be given to a linescan camera with::
+
+    cam_gen --camera-type linescan              \
+      input.tif --input-camera input.json       \
+      --linescan-intrinsics-from reference.json \
+      -o output.json
+
+The intrinsics of ``reference.json`` replace those of the input camera. The rays
+of the pixels of an image line, in the camera frame, are then compared before
+and after, and the rotation that best maps the new rays onto the old ones is
+applied to all orientations. The positions and times are kept. The produced
+camera is in the CSM model state format (:numref:`csm_state`).
+
+The largest change in the ray of a pixel is printed, in pixels. If the two
+cameras are of the same sensor, this is well below a pixel (0.06 pixels for the
+ASTER cameras of one pass), and the produced camera images the ground as before.
+A warning is printed when it is over half a pixel.
+
+This can be validated with ``cam_test`` (:numref:`cam_test`), comparing the input
+and produced cameras.
+
+An example of using this for ASTER cameras on a rig is in :numref:`aster_rig`.
+
 .. _opticalbar2csm:
 
 Fit CSM to Optical Bar
@@ -608,8 +666,18 @@ Command-line options
     The camera optical center (horizontal and vertical components). If
     ``--pixel-pitch`` is in millimeters, this must be in millimeters as well. If
     not specified for pinhole cameras, it will be set to image center (half of
-    image dimensions) times the pixel pitch. The optical bar camera always uses
-    the image center.
+    image dimensions) times the pixel pitch. For an optical bar camera, this can
+    be set together with ``--sample-file``.
+
+--optical-bar-preset <string (default: "")>
+    Write the design motion of an optical bar camera of this system: ``kh9``,
+    ``kh4b``, or ``kh4a``. This sets the focal length, motion compensation
+    factor, and velocity, and makes the camera center the one at mid-scan.
+    Needs ``--optical-bar-camera``. See :numref:`cam_gen_opticalbar`.
+
+--optical-bar-camera <string (default: "")>
+    With ``--optical-bar-preset``, the camera of the system: ``forward`` or
+    ``aft``.
 
 --pixel-pitch <float (default: 0.0)>
     The camera pixel pitch, that is, the width of a pixel. It can be in millimeters,
@@ -759,6 +827,14 @@ Command-line options
     With ``--linescan-crop``, also keep the positions and orientations
     needed for this many lines before the first line and after the last line
     of the cropped image.
+
+--linescan-intrinsics-from <string (default: "")>
+    Replace the intrinsics of the input CSM linescan camera with those of
+    this CSM linescan camera of the same sensor, and rotate the
+    orientations so each pixel sees the same ground. Positions and times
+    are kept. Write a CSM camera. Requires ``--camera-type linescan`` and
+    ``--input-camera``. See :numref:`cam_gen_linescan_intrinsics`, and an
+    example in :numref:`aster_rig`.
 
 --threads <integer (default: 0)>
     Select the number of threads to use for each process. If 0, use

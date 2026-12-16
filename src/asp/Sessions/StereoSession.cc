@@ -65,13 +65,16 @@ namespace asp {
                                  std::string const& left_camera_file,
                                  std::string const& right_camera_file,
                                  std::string const& out_prefix,
-                                 std::string const& input_dem) {
+                                 std::string const& input_dem,
+                                 std::string const& in_prefix) {
     m_options           = options;
     m_left_image_file   = left_image_file;
     m_right_image_file  = right_image_file;
     m_left_camera_file  = left_camera_file;
     m_right_camera_file = right_camera_file;
     m_out_prefix        = out_prefix;
+    // The input prefix is optional. If not set, use the output prefix.
+    m_in_prefix         = in_prefix.empty() ? out_prefix : in_prefix;
     m_input_dem         = input_dem;
 
     // Read the cameras used in mapprojection
@@ -451,9 +454,9 @@ std::string StereoSession::left_cropped_image(bool do_crop) const{
   if (do_crop) {
     // In stereo_dist_mode, the cropped and normalized image is L.tif, L-cropped.tif is skipped
     if (stereo_settings().stereo_dist_mode)
-      cropped_image = m_out_prefix + "-L.tif";
+      cropped_image = m_in_prefix + "-L.tif";
     else
-      cropped_image = m_out_prefix + "-L-cropped.tif";
+      cropped_image = m_in_prefix + "-L-cropped.tif";
   }
   std::cout << "left_cropped_image: " << cropped_image << "\n";
   return cropped_image;
@@ -464,9 +467,9 @@ std::string StereoSession::right_cropped_image(bool do_crop) const{
   if (do_crop) {
     // In stereo_dist_mode, the cropped and normalized image is R.tif, R-cropped.tif is skipped
     if (stereo_settings().stereo_dist_mode)
-      cropped_image = m_out_prefix + "-R.tif";
+      cropped_image = m_in_prefix + "-R.tif";
     else
-      cropped_image = m_out_prefix + "-R-cropped.tif";
+      cropped_image = m_in_prefix + "-R-cropped.tif";
   }
   std::cout << "right_cropped_image: " << cropped_image << "\n";
   return cropped_image;
@@ -512,14 +515,14 @@ void StereoSession::get_input_image_crops(vw::BBox2i &left_image_crop,
 
 vw::TransformPtr StereoSession::tx_left_homography() const {
   vw::Matrix<double> tx
-    = asp::alignmentMatrix(m_out_prefix, asp::stereo_settings().alignment_method,
+    = asp::alignmentMatrix(m_in_prefix, asp::stereo_settings().alignment_method,
                            "left");
   return vw::TransformPtr(new vw::HomographyTransform(tx));
 }
 
 vw::TransformPtr StereoSession::tx_right_homography() const {
   vw::Matrix<double> tx
-    = asp::alignmentMatrix(m_out_prefix, asp::stereo_settings().alignment_method,
+    = asp::alignmentMatrix(m_in_prefix, asp::stereo_settings().alignment_method,
                            "right");
   return vw::TransformPtr(new vw::HomographyTransform(tx));
 }

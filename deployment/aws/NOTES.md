@@ -92,6 +92,11 @@ extremes.
 
 ## First runs on the real service (2026-12-10/11)
 
+> Correction (2026-12-16): every per-tile figure below, and the pertile row
+> above, was run with the statistics bug described in "Per-tile and strips
+> agree" at the end. The window's edge adds to the difference too. Do not read
+> them as the accuracy of the per-tile strategy.
+
 Stack `asp-lambda`, us-east-1, personal account; function `asp-stereo`,
 10,240 MB (6 vCPU), 10 GB /tmp, python3.13 arm64. Three things broke on the
 way to the first clean run, none of them in the handler logic:
@@ -265,3 +270,63 @@ Reading it:
 - Strip-pair wall is one wave of 508 tiles at 2048 px (concurrency 1000),
   so it is set by the slowest tile plus plan and mosaic; the full-strip
   mosaic time is assumed (120 s), not measured.
+
+## Per-tile and strips agree (2026-12-16)
+
+The earlier runs put the per-tile strategy further from the master build than
+strips (12.6 vs 5.8 cm at 1024 px, 24 vs 19 cm at 2048 px). Neither cause is
+the strategy itself.
+
+1. **Statistics bug, fixed in `mode_tile`.** The handler fetched the shared
+   statistics before it mapprojected the tile's window. `stereo_pprc` ignores a
+   statistics file older than its image, so each per-tile run normalized by its
+   own statistics: medians from 256 to 338 over the four 2048 px tiles, where
+   strips used 271 and 303 for all of them. They are now fetched after
+   the mapprojection, and the tile result reports `shared_stats`. Only our
+   handler had this: `stereo_dist` computes them after mapprojecting.
+2. **The test window's edge.** The strips stop at the window, so a strips tile
+   there has no image under its outer padding, and a per-tile one does. In the
+   16-tile runs above (with the bug) the two strategies differ by 2.1 cm mean
+   over the 4 interior tiles and 13 cm over the 12 edge tiles. All four 2048 px
+   tiles touch the edge. Compare strategies on interior tiles only.
+
+The mapprojected pixels are identical in both. Interior 1024 px tiles, x86_64
+daily build of 2026-12-16, mean absolute difference from the strips DEM:
+
+| per-tile run | tile 5 | tile 10 |
+|---|---|---|
+| with the bug | 0.8 cm | 5.1 cm |
+| fixed | 0.3 cm | 0.1 cm |
+| fixed, given the strips statistics | byte-identical | byte-identical |
+
+What remains is the plan's statistics coming from an 8 m mapprojection. Two
+tiles of one scene, run locally; not repeated on Lambda yet.
+
+## Storage type of the mapprojected images (2026-12-16)
+
+One 768 m window, 1 m DEM, mean absolute difference from the Float32 result:
+
+| | search range chosen by ASP | range fixed at 14 x 32 px |
+|---|---|---|
+| Int16 | 2.8 cm | 8.6 cm |
+| Int16, DN x 10 | 1.9 cm | 7.1 cm |
+| UInt16 | 12.5 cm | 12.8 cm |
+
+For scale, Float32 moves by 7.1 cm when only the search range changes, from 13 x
+31 to 14 x 32 px. Float32 stays the default: per-tile windows never leave `/tmp`.
+A 4096 px strip as a COG with overviews (Deflate, predictor) is 66.7 MB as
+Float32, 34.9 as Int16 x 10, 25.9 as Int16.
+
+## Mosaic inputs over /vsis3/ (2026-12-16)
+
+`dem_mosaic` reads tile DEMs by `/vsis3/` path unchanged: the four 2048 px
+tiles give the same pixels as local copies, and the same mosaic made as four
+pieces (`--tile-size 1024 --tile-index N`) has no differing pixel. Run from a
+laptop, not on Lambda. The handler still downloads the tiles.
+
+## Full strips do not fit the strips strategy
+
+Extrapolated, not measured: mapprojecting 16.8 Mpx took 23 s, so a 2.13 Gpx
+strip needs about 49 minutes against the 15 minute limit, and its two Float32
+copies about 18 GB against 10 GB of `/tmp`. Per-tile is the production
+strategy; strips is for testing.

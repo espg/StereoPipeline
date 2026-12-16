@@ -10,10 +10,14 @@ One function, dispatched on event["mode"]:
   plan        write the tile list and the per-image statistics that every tile
               shares, plus <job>/plan.json
   tile        run stereo_tile for one tile (pprc through point2dem), upload the
-              tile products to <job>/tiles/<index>/
-  mosaic      dem_mosaic over the tile DEMs, write <job>/mosaic/run-DEM.tif
+              tile DEM to <job>/tiles/<index>/ (more with "keep" and "ortho")
+  mosaic      dem_mosaic over the tile DEMs, write <job>/mosaic/run-DEM.tif,
+              then the catalog
+  catalog     list the job's rasters in <job>/catalog.json for gridlook
 
-Two strategies for how a tile gets its mapprojected pixels, chosen in the plan:
+Two strategies for how a tile gets its mapprojected pixels, chosen in the plan.
+pertile is the one for production; strips waits for two whole-strip
+mapprojections before the fan-out and is kept for testing and comparison:
 
   strips      the whole strips are mapprojected once (mapproject mode) and every
               tile reads its window plus padding straight from S3 through GDAL's
@@ -245,6 +249,40 @@ class CpuClock:
         return {"cpu_s": round(cpu, 1), "cores_busy": round(cpu / wall, 2) if wall else None}
 
 
+def gdalinfo(path):
+    """gdalinfo -json of a local path or URL."""
+    p = subprocess.run([tool("gdalinfo"), "-json", gdal_path(path)], capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"gdalinfo failed on {path}:\n{p.stderr.strip()[-2000:]}")
+    return json.loads(p.stdout)
+
+
+def describe(path):
+    """Grid, type and EPSG code of a raster. Raises if it carries no EPSG code:
+    gridlook refuses a user-defined CRS, so no step may lose the code."""
+    info = gdalinfo(path)
+    epsg = info.get("stac", {}).get("proj:epsg")
+    if not epsg:
+        raise RuntimeError(f"{path} has no EPSG code in its georeference; set t_srs to EPSG:<code>")
+    band = info["bands"][0]
+    return {"size": info["size"], "epsg": int(epsg), "dtype": band["type"],
+            "nodata": band.get("noDataValue"), "overviews": [o["size"] for o in band.get("overviews", [])]}
+
+
+def cog(src, dst, extra=(), logfile=None):
+    """Rewrite a raster as a cloud-optimized GeoTIFF with overviews, which
+    gridlook uses as zoom levels. Returns the seconds it took."""
+    dt, _ = run([tool("gdal_translate"), "-q", "-of", "COG", "-co", "COMPRESS=DEFLATE", "-co", "PREDICTOR=YES",
+                 "-co", "BLOCKSIZE=256", "-co", "OVERVIEWS=AUTO", "-co", "BIGTIFF=IF_SAFER"] +
+                list(extra) + [src, dst], logfile=logfile)
+    return dt
+
+
+def with_cog(options):
+    """An ASP tool's option list with --cog, unless it is already there."""
+    return list(options) if "--cog" in options else list(options) + ["--cog"]
+
+
 def fresh_workdir(name):
     """A clean work directory under /tmp; warm containers keep /tmp between invocations."""
     for d in glob.glob(os.path.join(TMP, "job-*")):
@@ -296,8 +334,11 @@ def cameras_local(event, work=None):
     return [camera_local(event["left_camera"]), camera_local(event["right_camera"])]
 
 
-def mapproject_cmd(threads, t_srs, tr, dem, image, camera, out, projwin=None, extra=()):
-    cmd = [tool("mapproject_single"), "--threads", threads, "--t_srs", t_srs, "--tr", tr]
+def mapproject_cmd(threads, t_srs, tr, dem, image, camera, out, projwin=None, extra=(), ot="Float32"):
+    """ot is the output type. Float32 keeps the interpolated values. Int16 is the
+    integer type to use: it holds ASP's -32768 nodata, while the unsigned types
+    turn it into 0, which valid pixels can also round to."""
+    cmd = [tool("mapproject_single"), "--threads", threads, "--t_srs", t_srs, "--tr", tr, "--ot", ot]
     if projwin:
         cmd += ["--t_projwin"] + [repr(float(v)) for v in projwin]
     cmd += list(extra) + [gdal_path(dem), gdal_path(image), camera, out]
@@ -374,9 +415,7 @@ def mode_dem(event, context):
     # the source or every DEM sample lands half a pixel off.
     _, info = run([tool("gdalinfo"), srcs[0]], logfile=logfile)
     aop = re.search(r"AREA_OR_POINT=(\w+)", info)
-    timings["finalize"], _ = run([tool("gdal_translate"), "-q", "-mo", f"AREA_OR_POINT={aop.group(1) if aop else 'Area'}",
-                                  "-co", "TILED=YES", "-co", "COMPRESS=DEFLATE",
-                                  "-co", "BLOCKXSIZE=256", "-co", "BLOCKYSIZE=256", warped, out], logfile=logfile)
+    timings["finalize"] = cog(warped, out, ["-mo", f"AREA_OR_POINT={aop.group(1) if aop else 'Area'}"], logfile)
     dem_url = join(job, "dem.tif")
     put(out, dem_url)
     put(logfile, join(job, "logs", "dem.log"))
@@ -405,14 +444,12 @@ def mode_mapproject(event, context):
     timings["mapproject"], _ = run(mapproject_cmd(threads, event.get("t_srs", "EPSG:32616"),
                                                   event.get("tr", 0.5), dem, image, cam,
                                                   raw if event.get("cog", True) else out,
-                                                  event.get("projwin"), event.get("mapproject_options", [])),
+                                                  event.get("projwin"), event.get("mapproject_options", []),
+                                                  event.get("map_ot", "Float32")),
                                    cwd=work, logfile=logfile)
     if event.get("cog", True):
-        # Cloud-optimized layout: tiled, offsets up front, no overviews (stereo
-        # reads full resolution only). ASP's own output is already 256x256
-        # tiled LZW; this mainly moves the directory to the front.
-        timings["cog"], _ = run([tool("gdal_translate"), "-q", "-of", "COG", "-co", "COMPRESS=LZW",
-                                 "-co", "BLOCKSIZE=256", "-co", "OVERVIEWS=NONE", raw, out], logfile=logfile)
+        # Stereo reads only the full resolution; the overviews are for viewing.
+        timings["cog"] = cog(raw, out, logfile=logfile)
         os.remove(raw)
     url = join(job, f"{which}_map.tif")
     put(out, url)
@@ -448,7 +485,8 @@ def mode_plan(event, context):
             "point2dem_options": event.get("point2dem_options", "--tr 1.0"),
             "left_camera": event["left_camera"], "right_camera": event["right_camera"],
             "left_image": event.get("left_image"), "right_image": event.get("right_image"),
-            "mapproject_options": event.get("mapproject_options", [])}
+            "mapproject_options": event.get("mapproject_options", []),
+            "map_ot": event.get("map_ot", "Float32")}
 
     if strategy == "strips":
         # Mapprojected strips written by the mapproject mode.
@@ -456,6 +494,7 @@ def mode_plan(event, context):
         for u in (lmap, rmap):
             if not exists(u):
                 raise RuntimeError(f"strips strategy needs {u}; run mode=mapproject first")
+        describe(lmap)  # no EPSG code: stop here, not after the tiles have run
         common = [gdal_path(lmap), gdal_path(rmap), lcam, rcam, "dist/run", "--dem", gdal_path(dem)] + stereo_options
         # stereo_parse writes dist/run-distTileList.txt from the overlap of the two georefs.
         timings["tile_list"], _ = run([tool("stereo_parse")] + common +
@@ -515,6 +554,7 @@ def mode_plan(event, context):
             timings[f"coarse_map_{which}"], _ = run(
                 mapproject_cmd(threads, t_srs, stats_tr, dem, img, cam, os.path.join(work, f"{which}_map.tif"),
                                grid["projwin"], plan["mapproject_options"]), cwd=work, logfile=logfile)
+        describe(os.path.join(work, "left_map.tif"))  # no EPSG code: stop here, not after the tiles have run
         timings["stats"], _ = run([tool("stereo_pprc"), "--stop-after-stats", "--threads", threads,
                                    "left_map.tif", "right_map.tif", lcam, rcam, "dist/run",
                                    "--dem", gdal_path(dem)] + stereo_options, cwd=work, logfile=logfile)
@@ -551,15 +591,13 @@ def mode_tile(event, context):
     t0 = time.time()
     clock = CpuClock()
     timings = {}
-    # Shared state: cameras, the two stats files and the tile list.
     cams = [camera_local(plan["left_camera"]), camera_local(plan["right_camera"])]
-    for name, url in plan["shared"].items():
-        fetch(url, os.path.join(dist, name))
     dem = gdal_path(plan["dem"])
     P = t["padding"]
 
     if plan["strategy"] == "strips":
         left, right = gdal_path(plan["left_map"]), gdal_path(plan["right_map"])
+        fetch(plan["shared"]["run-distTileList.txt"], os.path.join(dist, "run-distTileList.txt"))
         tile_index = index
     else:
         # Mapproject just this tile's padded window; inside that small image
@@ -567,25 +605,39 @@ def mode_tile(event, context):
         for which, img, cam in (("left", plan["left_image"], cams[0]), ("right", plan["right_image"], cams[1])):
             timings[f"mapproject_{which}"], _ = run(
                 mapproject_cmd(threads, plan["t_srs"], plan["tr"], plan["dem"], img, cam,
-                               os.path.join(work, f"{which}_map.tif"), t["projwin"], plan.get("mapproject_options", [])),
+                               os.path.join(work, f"{which}_map.tif"), t["projwin"], plan.get("mapproject_options", []),
+                               plan.get("map_ot", "Float32")),
                 cwd=work, logfile=logfile)
         with open(os.path.join(dist, "run-distTileList.txt"), "w") as f:
             f.write(f"{P} {P} {t['w']} {t['h']} {P}\n")
         left, right = "left_map.tif", "right_map.tif"
         tile_index = 0
 
+    # The image statistics every tile shares. Fetched after the windows are
+    # mapprojected: stereo_pprc ignores a statistics file older than its image
+    # and would normalize each tile by the tile's own statistics instead.
+    for name, url in plan["shared"].items():
+        if name.endswith("-stats.tif"):
+            fetch(url, os.path.join(dist, name))
+
     cmd = [sys.executable, tool("stereo_tile"), "--tile-index", tile_index,
            "--entry-point", int(event.get("entry_point", 0)), "--stop-point", int(event.get("stop_point", 9)),
-           "--threads", threads, "--dem", dem, "--point2dem-options=" + plan["point2dem_options"]]
+           "--threads", threads, "--dem", dem,
+           "--point2dem-options=" + " ".join(with_cog(plan["point2dem_options"].split()))]
     cmd += plan["stereo_options"] + [left, right, cams[0], cams[1], "dist/run"]
-    timings["stereo_tile"], _ = run(cmd, cwd=work, logfile=logfile)
+    timings["stereo_tile"], out = run(cmd, cwd=work, logfile=logfile)
+    shared_stats = out.count("Reading statistics from file") >= 2
+    if not shared_stats:
+        log("WARNING: stereo_pprc did not report reading the shared statistics")
 
-    # Upload the requested products from the tile directory.
+    # Upload the DEM and the logs; the point cloud (run-PC.tif) and disparity
+    # (run-F.tif) are some 70 MB per 2048 px tile and nothing downstream reads
+    # them, so they stay in /tmp unless "keep" asks for them.
     tile_dirs = [d for d in glob.glob(os.path.join(dist, "run-*_*_*_*")) if os.path.isdir(d)]
     if len(tile_dirs) != 1:
         raise RuntimeError(f"expected one tile directory, found {tile_dirs}")
     tdir = tile_dirs[0]
-    keep = event.get("keep", ["run-DEM.tif", "run-PC.tif", "run-F.tif", "run-IntersectionErr.tif"])
+    keep = ["run-DEM.tif"] + list(event.get("keep", []))
     out_prefix = join(job, "tiles", f"{index:04d}")
     uploaded = {}
     for f in sorted(os.listdir(tdir)):
@@ -593,9 +645,21 @@ def mode_tile(event, context):
         if os.path.isfile(p) and not os.path.islink(p) and (f in keep or f.endswith(".txt")):
             uploaded[f] = os.path.getsize(p)
             put(p, join(out_prefix, f))
+    # Optional orthoimages of the tile without its padding, so that neighbours
+    # meet edge to edge on the plan's grid. The strips strategy has the whole
+    # strips in the job already.
+    if plan["strategy"] == "pertile":
+        for which in event.get("ortho", []):
+            name = f"{which}_ortho.tif"
+            p = os.path.join(work, name)
+            timings[f"ortho_{which}"] = cog(os.path.join(work, f"{which}_map.tif"), p,
+                                            ["-srcwin", P, P, t["w"], t["h"]], logfile)
+            uploaded[name] = os.path.getsize(p)
+            put(p, join(out_prefix, name))
     put(logfile, join(out_prefix, "tile.log"))
     result = {"mode": "tile", "index": index, "strategy": plan["strategy"], "tile": t,
               "tile_dir": os.path.basename(tdir), "output": out_prefix, "uploaded": uploaded,
+              "shared_stats": shared_stats,
               "threads": threads, "timings_s": timings, "wall_s": round(time.time() - t0, 2),
               "max_rss_mb": round(max_rss_mb()), "tmp_free_mb": round(disk_free_mb(TMP)), **clock.report()}
     return result
@@ -628,16 +692,61 @@ def mode_mosaic(event, context):
         f.write("\n".join(local) + "\n")
     out = os.path.join(work, f"run-{product}.tif")
     timings["dem_mosaic"], _ = run([tool("dem_mosaic"), "--threads", threads, "--dem-list", lst, "-o", out] +
-                                   event.get("dem_mosaic_options", []), cwd=work, logfile=logfile)
+                                   with_cog(event.get("dem_mosaic_options", [])), cwd=work, logfile=logfile)
     url = put(out, join(job, "mosaic", f"run-{product}.tif"))
     put(logfile, join(job, "logs", f"mosaic_{product}.log"))
-    return {"mode": "mosaic", "product": product, "n_inputs": len(urls), "output": url,
+    t1 = time.time()
+    catalog = write_catalog(job)
+    timings["catalog"] = round(time.time() - t1, 2)
+    return {"mode": "mosaic", "product": product, "n_inputs": len(urls), "output": url, "catalog": catalog["catalog"],
             "bytes": os.path.getsize(out), "threads": threads, "timings_s": timings,
             "wall_s": round(time.time() - t0, 2), "max_rss_mb": round(max_rss_mb()), **clock.report()}
 
 
+# --------------------------------------------------------------------------
+# mode: catalog
+# --------------------------------------------------------------------------
+# Rasters of a job that the catalog lists, in this order: path under the job
+# (regular expression), product tag, title.
+CATALOG = [(r"mosaic/run-(\w+)\.tif", "mosaic", "{} mosaic"),
+           (r"dem\.tif", "input-dem", "Input DEM"),
+           (r"(left|right)_map\.tif", "strip", "Mapprojected {} strip"),
+           (r"tiles/(\d+)/run-DEM\.tif", "tile-dem", "Tile {} DEM"),
+           (r"tiles/(\d+)/(left|right)_ortho\.tif", "tile-ortho", "Tile {} {} orthoimage")]
+
+
+def write_catalog(job):
+    """Write <job>/catalog.json, a gridlook catalog (docs/catalogs.md in the
+    gridlook repository) of the rasters that exist under the job."""
+    root = job.rstrip("/") + "/"
+    found = []
+    for url in sorted(list_files(job)):
+        for rank, (pattern, product, title) in enumerate(CATALOG):
+            m = re.fullmatch(pattern, url[len(root):])
+            if m:
+                found.append((rank, url, product, title.format(*m.groups())))
+    found.sort()
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        infos = list(pool.map(lambda f: describe(f[1]), found))
+    datasets = []
+    for (_, url, product, title), d in zip(found, infos):
+        levels = ", ".join(f"{w} x {h}" for w, h in d["overviews"]) or "none"
+        # gridlook keeps string tags only, and makes a filter of each one
+        datasets.append({"title": title, "url": url,
+                         "tags": {"product": product, "epsg": str(d["epsg"]), "dtype": d["dtype"]},
+                         "description": f"{d['size'][0]} x {d['size'][1]} px, nodata {d['nodata']}, overviews: {levels}"})
+    url = put_json({"type": "gridlook_catalog", "title": root.rstrip("/").split("/")[-1], "datasets": datasets},
+                   join(job, "catalog.json"))
+    return {"catalog": url, "n_datasets": len(datasets)}
+
+
+def mode_catalog(event, context):
+    t0 = time.time()
+    return {"mode": "catalog", **write_catalog(event["job"]), "wall_s": round(time.time() - t0, 2)}
+
+
 MODES = {"dem": mode_dem, "mapproject": mode_mapproject, "plan": mode_plan,
-         "tile": mode_tile, "mosaic": mode_mosaic}
+         "tile": mode_tile, "mosaic": mode_mosaic, "catalog": mode_catalog}
 
 
 def result_url(event):

@@ -61,6 +61,12 @@ def parse_args():
     p.add_argument("--padding", type=int, default=256)
     p.add_argument("--point2dem-options", default="--tr 1.0")
     p.add_argument("--stereo-options", nargs="*", help="override the default asp_mgm options")
+    p.add_argument("--map-ot", default="Float32", choices=["Float32", "Int16"],
+                   help="type of the mapprojected images; Int16 rounds to whole DNs, for about a third of the size")
+    p.add_argument("--ortho", nargs="+", default=[], choices=["left", "right"],
+                   help="also upload each tile's mapprojected image(s), without padding (per-tile strategy)")
+    p.add_argument("--keep", nargs="+", default=[], metavar="FILE",
+                   help="tile products to upload besides the DEM, such as run-PC.tif run-F.tif")
     p.add_argument("--tiles", type=int, nargs="*", help="tile indices to run (default: all)")
     p.add_argument("--concurrency", type=int, default=16)
     p.add_argument("--threads", type=int, help="threads for the C++ tools (default: from memory)")
@@ -170,7 +176,8 @@ def main():
     results = {"job": a.job, "strategy": a.strategy, "function": a.function, "steps": []}
     common = {"job": a.job, "left_image": a.left, "right_image": a.right, "left_camera": a.left_cam,
               "right_camera": a.right_cam, "t_srs": a.t_srs, "tr": a.tr, "projwin": a.projwin,
-              "tile_size": a.tile_size, "tile_padding": a.padding, "point2dem_options": a.point2dem_options}
+              "tile_size": a.tile_size, "tile_padding": a.padding, "point2dem_options": a.point2dem_options,
+              "map_ot": a.map_ot}
     if a.stereo_options:
         common["stereo_options"] = a.stereo_options
     if a.threads:
@@ -223,6 +230,7 @@ def main():
                 t0 = time.time()
                 with cf.ThreadPoolExecutor(a.concurrency) as ex:
                     futs = {ex.submit(step, f"tile_{i:04d}@{mem or 'cfg'}", {"mode": "tile", "job": a.job, "index": i,
+                                                                            "ortho": a.ortho, "keep": a.keep,
                                                                             **({"threads": a.threads} if a.threads else {})},
                                       f"{a.job.rstrip('/')}/results/tile-{i:04d}.json"): i for i in tiles}
                     done = [f.result() for f in cf.as_completed(futs)]

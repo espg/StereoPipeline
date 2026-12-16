@@ -12,11 +12,11 @@ Background and measurements are in `slim/NOTES.md`.
 | `template.yaml` | CloudFormation: execution role, two ASP layers, one function, optional output bucket |
 | `stand_up.sh` | stage the zips into a same-region bucket and deploy the stack (env-driven, `--yes` to skip the prompt) |
 | `build_function.sh` | zip `lambda_handler.py` |
-| `lambda_handler.py` | the function: modes `dem`, `mapproject`, `plan`, `tile`, `mosaic` |
+| `lambda_handler.py` | the function: modes `dem`, `mapproject`, `plan`, `tile`, `mosaic`, `catalog` |
 | `invoke.py` | drive a whole job from a laptop, report timings and billing, sweep memory sizes |
 | `local_test.sh` | run every mode in the Lambda base image with local files, no AWS |
 
-## One function, five modes
+## One function, six modes
 
 The event's `mode` selects the step; a job is a prefix, `s3://bucket/jobs/<name>/`.
 
@@ -29,20 +29,38 @@ The event's `mode` selects the step; a job is a prefix, `s3://bucket/jobs/<name>
   and written as a cloud-optimized GeoTIFF, `<job>/<left|right>_map.tif`.
 - `plan`: the tile list and the two statistics files every tile shares, plus
   `<job>/plan.json`. Two strategies:
-  - `strips`: tiles read their window from the mapprojected strips on S3
+  - `strips`, for testing and comparison: tiles read their window from the mapprojected strips on S3
     (about 27 MB per 1024 px tile with 256 px padding). The tile list comes
     from `stereo_parse --stereo-dist-tile-params` and the statistics from
     `stereo_pprc --stop-after-stats` on the full mapprojected images, exactly
     as `stereo_dist` does.
-  - `pertile`: the plan fixes one output grid from
+  - `pertile`, the default: the plan fixes one output grid from
     `mapproject_single --query-projection` on both strips and lays the tiles
     over the overlap; each tile mapprojects only its own padded window (about
     1.3 s per strip). The statistics come from a coarse mapprojection of the
     overlap (`stats_tr`, default 16 times `tr`).
 - `tile`: `stereo_tile` for one tile, pprc through point2dem, unmodified.
-  Uploads the products in `keep` (default DEM, PC, F, IntersectionErr) and the
-  logs to `<job>/tiles/<index>/`, and a result JSON to `<job>/results/`.
-- `mosaic`: `dem_mosaic` over the tile DEMs to `<job>/mosaic/run-DEM.tif`.
+  Uploads the tile DEM and the logs to `<job>/tiles/<index>/`, and a result JSON
+  to `<job>/results/`. The rest stays in `/tmp` unless asked for:
+  - `keep` (driver: `--keep run-PC.tif run-F.tif`) adds tile products, such as
+    the point cloud and the disparity, some 70 MB per 2048 px tile.
+  - `ortho` (driver: `--ortho left right`, `pertile` only) adds the tile's
+    mapprojected images, without padding, as `<left|right>_ortho.tif`.
+- `mosaic`: `dem_mosaic` over the tile DEMs to `<job>/mosaic/run-DEM.tif`, then
+  the catalog.
+- `catalog`: `<job>/catalog.json`, the job's rasters in gridlook's catalog
+  format. `mosaic` writes it; the mode is for a job that has none.
+
+## Outputs for viewing
+
+Every raster of a job is a cloud-optimized GeoTIFF with overviews, which gridlook
+uses as zoom levels, and carries an EPSG code. A `t_srs` without one stops the
+job in `plan`, before the tiles run.
+
+Mapprojected images are Float32. `map_ot` (driver: `--map-ot Int16`) stores
+them as whole DNs at about a third of the size, for a strip that would not fit
+in `/tmp` or for orthoimages to view. Use Int16 rather than UInt16: ASP's nodata
+value, -32768, becomes 0 in an unsigned type, which valid pixels can round to.
 
 Shared state between tiles is twelve floats (the statistics) and one tile-list
 line. Cameras are fetched to `/tmp/cameras/<name>` in every invocation because

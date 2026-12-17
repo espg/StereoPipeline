@@ -245,6 +245,10 @@ Resources:
           GDAL_DISABLE_READDIR_ON_OPEN: EMPTY_DIR
           CPL_VSIL_CURL_CHUNK_SIZE: "1048576"
           CPL_VSIL_CURL_CACHE_SIZE: "268435456"
+          # GDAL does not retry by default. Hundreds of tiles opening the same
+          # images at once can get "503 Slow Down" from S3.
+          GDAL_HTTP_MAX_RETRY: "6"
+          GDAL_HTTP_RETRY_DELAY: "1"
           # Writable scratch for GDAL/PROJ (the network grid cache) and ASP.
           HOME: /tmp
           PROJ_USER_WRITABLE_DIRECTORY: /tmp/proj
@@ -264,15 +268,17 @@ Resources:
 
   # Tile events are dispatched asynchronously by the driver and polled for
   # their result object. A timed-out or OOM tile is deterministic, so pin
-  # retries to 0 and keep the event age minimal so no late delivery starts
-  # after the driver has stopped waiting.
+  # retries to 0. Lambda holds a call until a worker is free and drops it
+  # silently past the event age: 60 s lost 166 of 391 tiles launched together,
+  # so allow 15 minutes. The driver reads this value and sends a call again
+  # only after it has passed.
   StereoFnAsyncConfig:
     Type: AWS::Lambda::EventInvokeConfig
     Properties:
       FunctionName: !Ref StereoFn
       Qualifier: "$LATEST"
       MaximumRetryAttempts: 0
-      MaximumEventAgeInSeconds: 60
+      MaximumEventAgeInSeconds: 900
 
 Outputs:
   FunctionArn:

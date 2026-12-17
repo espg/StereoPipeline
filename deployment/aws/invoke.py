@@ -24,7 +24,9 @@ import argparse
 import concurrent.futures as cf
 import json
 import os
+import re
 import sys
+import threading
 import time
 
 import boto3
@@ -87,12 +89,70 @@ def parse_args():
     return p.parse_args()
 
 
+class LogWatch:
+    """Follow the function's START and REPORT lines, in one thread for all tiles:
+    CloudWatch allows only a few log queries per second, so hundreds of tiles
+    cannot each ask about their own run."""
+    LINE = re.compile(r"(START|REPORT) RequestId: ([0-9a-f-]{36})|([0-9a-f-]{36})")
+
+    def __init__(self, logs, group, every_s=15):
+        self.logs, self.group, self.every_s = logs, group, every_s
+        self.runs, self.lock, self.since = {}, threading.Lock(), None
+        self.read_to = 0  # the log is known up to this time
+
+    def begin(self, since):
+        with self.lock:
+            if self.since is None:
+                self.since = since - 60
+                threading.Thread(target=self._follow, daemon=True).start()
+
+    def get(self, request_id):
+        with self.lock:
+            return dict(self.runs.get(request_id, {}))
+
+    def _follow(self):
+        while True:
+            t = time.time()
+            try:
+                self._read()
+                self.read_to = t
+                self.since = t - 120  # lines can arrive late; reading one twice is harmless
+            except Exception as e:
+                print(f"    log query failed, will retry: {str(e)[:200]}", flush=True)
+            time.sleep(self.every_s)
+
+    def _read(self):
+        pages = self.logs.get_paginator("filter_log_events").paginate(
+            logGroupName=self.group, startTime=int(self.since * 1000),
+            filterPattern='?"START RequestId" ?"REPORT RequestId" ?"Runtime exited" ?"Task timed out" ?OutOfMemory')
+        for page in pages:
+            for e in page["events"]:
+                msg = e["message"].strip()
+                m = self.LINE.search(msg)
+                if not m:
+                    continue
+                with self.lock:
+                    run = self.runs.setdefault(m[2] or m[3], {})
+                    if m[1] == "START":
+                        run["start"] = e["timestamp"] / 1000
+                    elif m[1] == "REPORT":
+                        run["report"] = msg.replace("\t", " ")
+                        run.setdefault("report_seen", time.time())
+                    elif msg[:300] not in run.setdefault("errors", []):
+                        run["errors"].append(msg[:300])
+
+
 class Fn:
     def __init__(self, name, region):
         self.name = name
         cfg = Config(read_timeout=920, connect_timeout=30, retries={"max_attempts": 0})
         self.lam = boto3.client("lambda", region_name=region, config=cfg)
         self.logs = boto3.client("logs", region_name=region)
+        self.watch = LogWatch(self.logs, f"/aws/lambda/{name}")
+        try:
+            self.event_age = self.lam.get_function_event_invoke_config(FunctionName=name).get("MaximumEventAgeInSeconds", 21600)
+        except self.lam.exceptions.ResourceNotFoundException:
+            self.event_age = 21600  # Lambda's default
 
     def invoke(self, event):
         t0 = time.time()
@@ -104,56 +164,59 @@ class Fn:
         body["client_wall_s"] = round(wall, 2)
         return body
 
-    def invoke_async(self, event, result_url, timeout_s=950, poll_s=10):
+    def invoke_async(self, event, result_url, timeout_s=950, poll_s=10, attempts=2):
         """Fire-and-forget invocation, then poll S3 for the result JSON the
         handler writes. Synchronous invocations that run longer than about
         five minutes have their idle HTTPS connection dropped by NATs on the
-        way, so the response never arrives even though the function finished."""
+        way, so the response never arrives even though the function finished.
+
+        Lambda queues an asynchronous call until a worker is free and drops it
+        without a word after MaximumEventAgeInSeconds (template.yaml), so the
+        timeout counts from the start of the run, and a call that never
+        started is sent again."""
         s3 = boto3.client("s3", region_name=self.lam.meta.region_name)
         b, k = result_url[5:].split("/", 1)
+        name = f"{event.get('mode')} {event.get('index', '')}".strip()
         try:
             s3.delete_object(Bucket=b, Key=k)  # stale result from a previous run
         except Exception:
             pass
         t0 = time.time()
-        r = self.lam.invoke(FunctionName=self.name, InvocationType="Event", Payload=json.dumps(event).encode())
-        if r["StatusCode"] != 202:
-            raise RuntimeError(f"async invoke of {event.get('mode')} returned {r['StatusCode']}")
-        rid = r["ResponseMetadata"]["RequestId"]  # same id the function logs
-        last_log_check = t0
-        while time.time() - t0 < timeout_s:
-            time.sleep(poll_s)
-            try:
-                body = json.loads(s3.get_object(Bucket=b, Key=k)["Body"].read())
-            except s3.exceptions.NoSuchKey:
-                # No result yet. A function killed by Lambda (out of memory,
-                # timeout) writes none, so look for its REPORT line.
-                if time.time() - last_log_check > 30:
-                    last_log_check = time.time()
-                    ended = self.ended_without_result(rid, t0)
-                    if ended:
-                        raise RuntimeError(f"{event.get('mode')} {event.get('index', '')} ended without a result: {ended}")
-                continue
-            if body.get("error"):
-                raise RuntimeError(f"{event.get('mode')} failed: {body['error'][:2000]}")
-            body["client_wall_s"] = round(time.time() - t0, 2)
-            return body
-        raise RuntimeError(f"{event.get('mode')} {event.get('index', '')}: no result at {result_url} after {timeout_s} s")
-
-    def ended_without_result(self, request_id, since):
-        """The REPORT line and any runtime error for a request, or None if still running."""
-        group = f"/aws/lambda/{self.name}"
-        try:
-            ev = self.logs.filter_log_events(logGroupName=group, startTime=int((since - 60) * 1000),
-                                             filterPattern=f'"{request_id}" ?REPORT ?"Runtime exited" ?"Task timed out" ?OutOfMemory')
-        except Exception:
-            return None
-        msgs = [e["message"].strip() for e in ev.get("events", [])]
-        if not any(m.startswith("REPORT") for m in msgs):
-            return None
-        errs = [m for m in msgs if not m.startswith("REPORT")]
-        rep = next(m for m in msgs if m.startswith("REPORT"))
-        return (errs[0][:300] + " | " if errs else "") + rep.replace("\t", " ")[:300]
+        for attempt in range(1, attempts + 1):
+            sent = time.time()
+            r = self.lam.invoke(FunctionName=self.name, InvocationType="Event", Payload=json.dumps(event).encode())
+            if r["StatusCode"] != 202:
+                raise RuntimeError(f"async invoke of {name} returned {r['StatusCode']}")
+            rid = r["ResponseMetadata"]["RequestId"]  # same id the function logs
+            self.watch.begin(sent)
+            while True:
+                time.sleep(poll_s)
+                try:
+                    body = json.loads(s3.get_object(Bucket=b, Key=k)["Body"].read())
+                except s3.exceptions.NoSuchKey:
+                    run = self.watch.get(rid)
+                    # A function killed by Lambda (out of memory, timeout)
+                    # writes no result, so its REPORT line is the only sign.
+                    # The grace period covers a result written just before it.
+                    if run.get("report") and time.time() - run["report_seen"] > 2 * poll_s:
+                        raise RuntimeError(f"{name} ended without a result: " +
+                                           " | ".join(run.get("errors", [])[:1] + [run["report"][:300]]))
+                    if run.get("start"):
+                        if time.time() - run["start"] > timeout_s:
+                            raise RuntimeError(f"{name}: no result at {result_url} {timeout_s} s after it started")
+                    elif self.watch.read_to - sent > self.event_age + 60:
+                        break  # dropped from the queue
+                    elif time.time() - sent > self.event_age + timeout_s:
+                        raise RuntimeError(f"{name}: no result at {result_url}, and the log cannot be read")
+                    continue
+                if body.get("error"):
+                    raise RuntimeError(f"{event.get('mode')} failed: {body['error'][:2000]}")
+                body["client_wall_s"] = round(time.time() - t0, 2)
+                body["queue_s"] = round(max(0.0, self.watch.get(rid).get("start", sent) - sent), 2)
+                body["attempts"] = attempt
+                return body
+            print(f"    {name}: never started (attempt {attempt} of {attempts})", flush=True)
+        raise RuntimeError(f"{name}: Lambda never started it in {attempts} attempts")
 
     def memory(self):
         return self.lam.get_function_configuration(FunctionName=self.name)["MemorySize"]
@@ -276,6 +339,10 @@ def main():
                 if not done:
                     raise RuntimeError("every tile failed")
                 walls = [d["wall_s"] for d in done]
+                queued = [d["queue_s"] for d in done if "queue_s" in d]
+                if queued:
+                    print(f"    {label}: waited for a worker: mean {sum(queued)/len(queued):.1f} s, max {max(queued):.1f} s; "
+                          f"{sum(d.get('attempts', 1) > 1 for d in done)} tiles sent again", flush=True)
                 bill = [d["billing"]["billed_ms"] / 1000 for d in done if d.get("billing")]
                 gbs = sum(bill) * (mem or fn.memory()) / 1024 if bill else None
                 print(f"    {label}: {len(done)} tiles in {time.time()-t0:.0f} s wall; per tile mean {sum(walls)/len(walls):.1f} s, "

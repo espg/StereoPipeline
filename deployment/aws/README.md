@@ -39,9 +39,12 @@ The event's `mode` selects the step; a job is a prefix, `s3://bucket/jobs/<name>
     over the overlap; each tile mapprojects only its own padded window (about
     1.3 s per strip). The statistics come from a coarse mapprojection of the
     overlap (`stats_tr`, default 16 times `tr`).
-- `tile`: `stereo_tile` for one tile, pprc through point2dem, unmodified.
-  Uploads the tile DEM and the logs to `<job>/tiles/<index>/`, and a result JSON
-  to `<job>/results/`. The rest stays in `/tmp` unless asked for:
+- `tile`: `stereo_tile` for one tile, pprc through point2dem. Uploads the tile
+  DEM and the logs to `<job>/tiles/<index>/`, and a result JSON to
+  `<job>/results/`. The DEM covers the tile plus `dem_clip` DEM pixels per side
+  (driver: `--dem-clip`, default 16, -1 for the whole padding), which leaves the
+  mosaic something to blend and drops the poor heights near the outer edge of
+  the padding. The rest stays in `/tmp` unless asked for:
   - `keep` (driver: `--keep run-PC.tif run-F.tif`) adds tile products, such as
     the point cloud and the disparity, some 70 MB per 2048 px tile.
   - `ortho` (driver: `--ortho left right`, `pertile` only) adds the tile's

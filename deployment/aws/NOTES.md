@@ -330,3 +330,26 @@ Extrapolated, not measured: mapprojecting 16.8 Mpx took 23 s, so a 2.13 Gpx
 strip needs about 49 minutes against the 15 minute limit, and its two Float32
 copies about 18 GB against 10 GB of `/tmp`. Per-tile is the production
 strategy; strips is for testing.
+
+## Tile DEMs are clipped to the tile plus 16 m (2026-12-16)
+
+Height difference between neighbouring tiles on their shared pixels, all 738
+seams of P001 (1536 px tiles, 256 px padding, 1 m DEM), by distance from the
+cut between the two tiles:
+
+| distance from the cut | median | mean | over 1 m |
+|---|---|---|---|
+| within 2 m | 0.10 m | 0.34 m | 8.1% |
+| 2 to 32 m | 0.10 m | 0.35 m | 8.2% |
+| 32 to 64 m | 0.11 m | 0.37 to 0.39 m | 9.3% |
+| 64 to 96 m | 0.13 to 0.15 m | 0.47 to 0.48 m | 13% |
+| 96 to 112 m | 0.20 to 0.24 m | 0.66 m | 19 to 20% |
+| last 4 m of the padding | 0.38 to 0.71 m | 0.92 to 1.18 m | 26 to 39% |
+
+The difference is flat to about 32 m and grows towards the edge of the padding,
+so point2dem now writes the tile plus 16 DEM pixels per side (`--t_projwin`).
+The kept pixels are identical to those of the unclipped DEM, and the tile's
+area is 61% of what it was. Clipping does not lower peak memory, which is set by
+`stereo_corr` on the padded images. It does not hide every seam either: over a
+hard cut 8.5% of pixels step by more than 1 m, against 0.7% between neighbouring
+pixels inside a tile.

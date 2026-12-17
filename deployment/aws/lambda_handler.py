@@ -285,6 +285,24 @@ def with_cog(options):
     return list(options) if "--cog" in options else list(options) + ["--cog"]
 
 
+def clip_dem(options, plan, t):
+    """point2dem options that write only the tile plus plan["dem_clip"] DEM
+    pixels per side. The correlator needs the full padding, but heights near
+    its outer edge are poor: neighbouring tiles disagree by over 1 m on a
+    quarter or more of the pixels there, against 8% at the cut between tiles
+    (NOTES.md). What is kept past the cut is for the mosaic to blend."""
+    clip, grid = plan.get("dem_clip"), plan.get("grid")
+    if clip is None or not grid or "--t_projwin" in options or "--t_srs" in options:
+        return options
+    if "--tr" not in options:
+        log("WARNING: no --tr in the point2dem options, the tile DEM is not clipped")
+        return options
+    tr = plan["tr"]
+    m = min(clip * float(options[options.index("--tr") + 1]), t["padding"] * tr)
+    x0, y1 = grid["x0"] + t["x"] * tr, grid["y1"] - t["y"] * tr
+    return options + ["--t_projwin"] + [repr(v) for v in (x0 - m, y1 - t["h"] * tr - m, x0 + t["w"] * tr + m, y1 + m)]
+
+
 def fresh_workdir(name):
     """A clean work directory under /tmp; warm containers keep /tmp between invocations."""
     for d in glob.glob(os.path.join(TMP, "job-*")):
@@ -494,7 +512,8 @@ def mode_plan(event, context):
             "left_camera": event["left_camera"], "right_camera": event["right_camera"],
             "left_image": event.get("left_image"), "right_image": event.get("right_image"),
             "mapproject_options": event.get("mapproject_options", []),
-            "map_ot": event.get("map_ot", "Float32")}
+            "map_ot": event.get("map_ot", "Float32"),
+            "dem_clip": event.get("dem_clip", 16)}  # DEM pixels; None keeps the whole padded tile
 
     if strategy == "strips":
         # Mapprojected strips written by the mapproject mode.
@@ -515,7 +534,8 @@ def mode_plan(event, context):
             for i, line in enumerate(l for l in f if l.strip()):
                 x, y, w, h, p = [int(v) for v in line.split()]
                 tiles.append({"index": i, "x": x, "y": y, "w": w, "h": h, "padding": p})
-        plan.update({"left_map": lmap, "right_map": rmap})
+        g = gdalinfo(lmap)["geoTransform"]  # the tile list counts pixels from this corner
+        plan.update({"left_map": lmap, "right_map": rmap, "grid": {"x0": g[0], "y1": g[3]}})
     elif strategy == "pertile":
         # Fix one output grid from the two strips' projected boxes, lay the
         # tiles over their overlap, and record each tile's padded window in
@@ -631,7 +651,7 @@ def mode_tile(event, context):
     cmd = [sys.executable, tool("stereo_tile"), "--tile-index", tile_index,
            "--entry-point", int(event.get("entry_point", 0)), "--stop-point", int(event.get("stop_point", 9)),
            "--threads", threads, "--dem", dem,
-           "--point2dem-options=" + " ".join(with_cog(plan["point2dem_options"].split()))]
+           "--point2dem-options=" + " ".join(with_cog(clip_dem(plan["point2dem_options"].split(), plan, t)))]
     cmd += plan["stereo_options"] + [left, right, cams[0], cams[1], "dist/run"]
     timings["stereo_tile"], out = run(cmd, cwd=work, logfile=logfile)
     shared_stats = out.count("Reading statistics from file") >= 2

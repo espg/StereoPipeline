@@ -60,6 +60,8 @@ def parse_args():
     p.add_argument("--tile-size", type=int, default=2048, help="stereo_dist's default; 1024 was used for the 16-tile comparisons")
     p.add_argument("--padding", type=int, default=256)
     p.add_argument("--point2dem-options", default="--tr 1.0")
+    p.add_argument("--dem-clip", type=int, default=16,
+                   help="DEM pixels each tile DEM keeps past its own edge, for blending; -1 keeps the whole padding")
     p.add_argument("--stereo-options", nargs="*", help="override the default asp_mgm options")
     p.add_argument("--map-ot", default="Float32", choices=["Float32", "Int16"],
                    help="type of the mapprojected images; Int16 rounds to whole DNs, for about a third of the size")
@@ -177,7 +179,7 @@ def main():
     common = {"job": a.job, "left_image": a.left, "right_image": a.right, "left_camera": a.left_cam,
               "right_camera": a.right_cam, "t_srs": a.t_srs, "tr": a.tr, "projwin": a.projwin,
               "tile_size": a.tile_size, "tile_padding": a.padding, "point2dem_options": a.point2dem_options,
-              "map_ot": a.map_ot}
+              "map_ot": a.map_ot, "dem_clip": None if a.dem_clip < 0 else a.dem_clip}
     if a.stereo_options:
         common["stereo_options"] = a.stereo_options
     if a.threads:

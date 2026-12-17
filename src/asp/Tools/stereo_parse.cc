@@ -68,7 +68,7 @@ void find_tile_at_loc(std::string const& tile_at_loc, ASPGlobalOptions const& op
 
   // Read the tiles
   std::string line;
-  std::string dir_list = opt.out_prefix + "-dirList.txt";
+  std::string dir_list = opt.in_prefix + "-dirList.txt";
   vw_out() << "Reading list of tiles: " << dir_list << "\n";
   std::ifstream ifs(dir_list);
   std::vector<BBox2i> boxes;
@@ -141,6 +141,7 @@ int main(int argc, char* argv[]) {
              << asp::stereo_settings().left_image_crop_win.width()   << ","
              << asp::stereo_settings().left_image_crop_win.height()  << "\n";
 
+    vw_out() << "in_prefix," << opt.in_prefix << "\n";
     vw_out() << "out_prefix," << output_prefix << "\n";
 
     // Output only the named options (no positional args) so that callers

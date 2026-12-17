@@ -133,7 +133,8 @@ SessionPtr StereoSessionFactory::create(std::string      & session_type, // in-o
                                         std::string const& out_prefix,
                                         std::string const& input_dem,
                                         bool allow_map_promote, 
-                                        bool total_quiet) {
+                                        bool total_quiet,
+                                        std::string const& in_prefix) {
 
   // Known user session types are:
   // DG, RPC, ISIS, Pinhole, NadirPinhole, OpticalBar, etc.
@@ -466,7 +467,7 @@ SessionPtr StereoSessionFactory::create(std::string      & session_type, // in-o
   session->initialize(options,         // Initialize the new object
                       left_image_file,  right_image_file,
                       left_camera_file, right_camera_file,
-                      out_prefix, input_dem);
+                      out_prefix, input_dem, in_prefix);
   session_type = session->name(); // update the session name 
 
   return session;

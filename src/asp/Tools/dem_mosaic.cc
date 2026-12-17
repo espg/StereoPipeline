@@ -1293,7 +1293,8 @@ void setupMosaicGeom(asp::DemMosaicOptions& opt,
                      int& rows) {
 
   // By default the output georef is equal to the first input georef
-  mosaic_georef = asp::readGeorefOrThrow(opt.dem_files[0]);
+  vw::GeoReference dem0_georef = asp::readGeorefOrThrow(opt.dem_files[0]);
+  mosaic_georef = dem0_georef;
 
   spacing = opt.tr;
   if (opt.target_srs_string != "" && spacing <= 0)
@@ -1311,9 +1312,10 @@ void setupMosaicGeom(asp::DemMosaicOptions& opt,
 
   // Use desired spacing if user-specified
   if (spacing > 0.0) {
-    // Get lonlat bounding box of the first DEM.
+    // Get lonlat bounding box of the first DEM. Use its own georef, as
+    // mosaic_georef may have the output projection with the input transform.
     vw::DiskImageView<float> dem0(opt.dem_files[0]);
-    vw::BBox2 llbox = mosaic_georef.pixel_to_lonlat_bbox(bounding_box(dem0));
+    vw::BBox2 llbox = dem0_georef.pixel_to_lonlat_bbox(bounding_box(dem0));
 
     // Reset transform with user provided spacing.
     vw::Matrix<double,3,3> transform = mosaic_georef.transform();
@@ -1399,9 +1401,21 @@ void setupMosaicGeom(asp::DemMosaicOptions& opt,
     if (T(1, 1) >= 0)
       vw::vw_throw(vw::ArgumentErr()
                    << "The output grid size in y must be negative.\n");
-    T(0, 2) = mosaic_bbox.min().x();
-    T(1, 2) = mosaic_bbox.max().y();
+    // The VW origin is the upper-left pixel corner for a pixel-as-area georef
+    // and that pixel's center for a pixel-as-point one.
+    double h = 0.0;
+    if (mosaic_georef.pixel_interpretation() == vw::GeoReference::PixelAsPoint)
+      h = 0.5 * spacing;
+    T(0, 2) = mosaic_bbox.min().x() + h;
+    T(1, 2) = mosaic_bbox.max().y() - h;
     mosaic_georef.set_transform(T);
+
+    // The corners of mosaic_bbox are the output pixel edges, so the size
+    // follows from the extent. The pixel box logic below is for pixel centers.
+    cols = (int)round(mosaic_bbox.width() / spacing);
+    rows = (int)round(mosaic_bbox.height() / spacing);
+    vw::vw_out() << "Mosaic size: " << cols << " x " << rows << " pixels.\n";
+    return;
   }
 
   // First-guess pixel box

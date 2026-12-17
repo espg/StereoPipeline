@@ -63,8 +63,8 @@ BBox2i transformed_crop_win(ASPGlobalOptions const& opt) {
   DiskImageView<PixelGray<float>> left_image(rsrc);
   BBox2i full_box = bounding_box(left_image);
 
-  if (fs::exists(opt.out_prefix+"-L.tif")) {
-    DiskImageView<PixelGray<float>> L_img(opt.out_prefix+"-L.tif");
+  if (fs::exists(opt.in_prefix+"-L.tif")) {
+    DiskImageView<PixelGray<float>> L_img(opt.in_prefix+"-L.tif");
     b = bounding_box(L_img);
   } else {
     b = full_box; // To not have an empty box
@@ -257,12 +257,12 @@ void estimate_convergence_angle(ASPGlobalOptions const& opt) {
   std::string match_filename;
   bool matches_as_txt = stereo_settings().matches_as_txt;
   if (have_aligned_matches)
-    match_filename = vw::match_filename(opt.out_prefix, "L.tif", "R.tif",
+    match_filename = vw::match_filename(opt.in_prefix, "L.tif", "R.tif",
                                         matches_as_txt);
   else
     match_filename = asp::stereoMatchFile(opt.session->left_cropped_image(crop_left),
                                           opt.session->right_cropped_image(crop_right),
-                                          opt.out_prefix, matches_as_txt);
+                                          opt.in_prefix, matches_as_txt);
   // The interest points must exist by now. But be tolerant of failure, as
   // this functionality is not critical.
   if (!fs::exists(match_filename)) {
@@ -574,7 +574,7 @@ void parseStereoArgs(int argc, char* argv[],
   // images.
   std::vector<std::string> files;
   std::string usage;
-  bool override_out_prefix = true;
+  const bool override_out_prefix = true;
   parseStereoHelper(argc, argv, opt, additional_options,
                     override_out_prefix, files, usage, exit_early);
 
@@ -693,6 +693,10 @@ void parseStereoHelper(int argc, char *argv[], ASPGlobalOptions& opt,
   if (!parseStereoFiles(override_out_prefix, input_files, // inputs
                         images, cameras, opt.out_prefix, opt.input_dem)) // outputs
     vw_throw(ArgumentErr() << "Missing the input files and/or output prefix.\n");
+  opt.in_prefix = asp::stereo_settings().input_prefix_override;
+  if (opt.in_prefix.empty())
+    opt.in_prefix = opt.out_prefix;
+
   if (images.size() >= 1)
     opt.in_file1 = images[0];
   if (images.size() >= 2)
@@ -708,9 +712,11 @@ void parseStereoHelper(int argc, char *argv[], ASPGlobalOptions& opt,
   vw::create_out_dir(opt.out_prefix);
 
   // Turn on logging to file, except for stereo_parse, as that one is called
-  // all the time.
+  // all the time, and for per-tile runs if asked to skip their logs.
   std::string prog_name = extract_prog_name(argv[0]);
-  if (prog_name.find("stereo_parse") == std::string::npos)
+  bool skip_log = (stereo_settings().skip_tile_logs &&
+                   !stereo_settings().output_prefix_override.empty());
+  if (prog_name.find("stereo_parse") == std::string::npos && !skip_log)
     asp::log_to_file(argc, argv, opt.stereo_default_filename, opt.out_prefix);
 
   // Handle crop wins and proj_win conversion
@@ -757,8 +763,8 @@ void parseStereoHelper(int argc, char *argv[], ASPGlobalOptions& opt,
       stereo_settings().trans_crop_win = transformed_crop_win(opt);
 
     // Intersect with L.tif which is the transformed and processed left image.
-    if (fs::exists(opt.out_prefix+"-L.tif")) {
-      DiskImageView<PixelGray<float>> L_img(opt.out_prefix+"-L.tif");
+    if (fs::exists(opt.in_prefix+"-L.tif")) {
+      DiskImageView<PixelGray<float>> L_img(opt.in_prefix+"-L.tif");
       stereo_settings().trans_crop_win.crop(bounding_box(L_img));
     }
   } else {
@@ -770,8 +776,8 @@ void parseStereoHelper(int argc, char *argv[], ASPGlobalOptions& opt,
     // we set it to the entire cropped image.
     if (stereo_settings().trans_crop_win == BBox2i(0, 0, 0, 0)) {
       stereo_settings().trans_crop_win = bounding_box(left_image);
-      if (fs::exists(opt.out_prefix+"-L.tif")) {
-        DiskImageView<PixelGray<float>> L_img(opt.out_prefix+"-L.tif");
+      if (fs::exists(opt.in_prefix+"-L.tif")) {
+        DiskImageView<PixelGray<float>> L_img(opt.in_prefix+"-L.tif");
         stereo_settings().trans_crop_win = bounding_box(L_img);
       }
     }
@@ -779,9 +785,9 @@ void parseStereoHelper(int argc, char *argv[], ASPGlobalOptions& opt,
 
   // If not using crop wins but the crop image exists, then things won't go well.
   if (!crop_left && !crop_right &&
-      (fs::exists(opt.out_prefix+"-L-cropped.tif") ||
-        fs::exists(opt.out_prefix+"-R-cropped.tif")))
-    vw_throw(ArgumentErr() << "The current output prefix '" << opt.out_prefix
+      (fs::exists(opt.in_prefix+"-L-cropped.tif") ||
+        fs::exists(opt.in_prefix+"-R-cropped.tif")))
+    vw_throw(ArgumentErr() << "The current input prefix '" << opt.in_prefix
               << "' has an old run which used --left-image-crop-win or "
               << "--proj-win, but the current run does not. Results will be "
               << "incorrect. Use a new output prefix.");
@@ -792,8 +798,8 @@ void parseStereoHelper(int argc, char *argv[], ASPGlobalOptions& opt,
   // could be anything. We'll regenerate any of those anyway soon.
   if ((stereo_settings().trans_crop_win.width () <= 0 ||
         stereo_settings().trans_crop_win.height() <= 0) &&
-      !fs::exists(opt.out_prefix+"-L-cropped.tif")     &&
-      !fs::exists(opt.out_prefix+"-R-cropped.tif")) {
+      !fs::exists(opt.in_prefix+"-L-cropped.tif")     &&
+      !fs::exists(opt.in_prefix+"-R-cropped.tif")) {
     vw_throw(ArgumentErr() << "Invalid region for doing stereo.\n\n");
   }
 
@@ -1018,7 +1024,8 @@ void parseStereoHelper(int argc, char *argv[], ASPGlobalOptions& opt,
                                                   opt.in_file1,   opt.in_file2,
                                                   opt.cam_file1,  opt.cam_file2,
                                                   opt.out_prefix, opt.input_dem,
-                                                  allow_map_promote, total_quiet);
+                                                  allow_map_promote, total_quiet,
+                                                  opt.in_prefix);
 
   // Load the cameras. They will be cached in the session.
   boost::shared_ptr<vw::CameraModel> camera_model1, camera_model2;
@@ -1035,9 +1042,11 @@ void parseStereoHelper(int argc, char *argv[], ASPGlobalOptions& opt,
   // stereo.default settings over into the results directory so that
   // we have a record of the most recent stereo.default that was used
   // with this data set.
-  asp::stereo_settings().write_copy(argc, argv,
-                                    opt.stereo_default_filename,
-                                    opt.out_prefix + "-stereo.default");
+  if (!is_tile_run(argc, argv)) {
+    asp::stereo_settings().write_copy(argc, argv,
+                                      opt.stereo_default_filename,
+                                      opt.out_prefix + "-stereo.default");
+  }
 }
 
 // Error checking for stereo

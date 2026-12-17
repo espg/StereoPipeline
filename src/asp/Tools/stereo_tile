@@ -251,8 +251,14 @@ if __name__ == '__main__':
         # Compute low-res disparity (uses sparse_disp for seed mode 3)
         tile_args = args + ['--output-prefix-override', tilePrefix]
         asp_stereo_utils.calc_lowres_disp(tile_args, opt, sep)
+        # SGM/MGM needs the correlation block to cover the whole padded tile,
+        # as in parallel_stereo. The tile itself does not change.
+        corr_args = list(args)
+        if asp_stereo_utils.use_padded_tiles(settings):
+            padded_size = max(tile.width, tile.height) + 2 * padding
+            asp_cmd_utils.set_option(corr_args, '--corr-tile-size', [padded_size])
         # Run full-res correlation
-        asp_stereo_utils.stereo_run('stereo_corr', args, opt, extra_args=extraArgs)
+        asp_stereo_utils.stereo_run('stereo_corr', corr_args, opt, extra_args=extraArgs)
 
     # Skip blend - in distributed stereo each tile goes to point cloud/DEM independently,
     # then only final DEMs are merged. No cross-talk needed until DEM merging.

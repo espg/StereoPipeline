@@ -83,6 +83,17 @@ Parameters:
       this template in the same account must choose a different name rather
       than failing on a collision. Needs CAPABILITY_NAMED_IAM.
 
+  PermissionsBoundaryArn:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional. ARN of a managed policy to set as the execution role's
+      permissions boundary, for accounts whose IAM grants allow creating roles
+      only with a specific boundary attached (for example
+      arn:aws:iam::<account>:policy/asp-lambda-boundary). The role's effective
+      permissions become the intersection of its inline policy and the
+      boundary. Leave empty in accounts without such a requirement.
+
   MemorySize:
     Type: Number
     Default: 10240
@@ -109,6 +120,7 @@ Parameters:
 
 Conditions:
   ShouldCreateBucket: !Equals [!Ref CreateOutputBucket, "true"]
+  HasPermissionsBoundary: !Not [!Equals [!Ref PermissionsBoundaryArn, ""]]
 
 Resources:
   OutputBucket:
@@ -126,6 +138,7 @@ Resources:
     Type: AWS::IAM::Role
     Properties:
       RoleName: !Ref ExecutionRoleName
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref "AWS::NoValue"]
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:

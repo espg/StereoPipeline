@@ -52,7 +52,13 @@ The event's `mode` selects the step; a job is a prefix, `s3://bucket/jobs/<name>
 - `mosaic`: `dem_mosaic` over the tile DEMs to `<job>/mosaic/run-DEM.tif`, then
   the catalog.
 - `catalog`: `<job>/catalog.json`, the job's rasters in gridlook's catalog
-  format. `mosaic` writes it; the mode is for a job that has none.
+  format. `mosaic` writes it; with `--no-mosaic` the driver runs this mode
+  instead, and the job's product is its tile DEMs.
+
+For tiles up to 1536 px the driver caps the correlator's buffers at 1500 MB
+(`--corr-memory-limit`, 0 for ASP's own default). ASP then narrows the search of
+its least certain pixels when a tile would need more, and skips some of them.
+Without the cap, tiles over tall buildings ran out of memory at 3008 MB.
 
 ## Outputs for viewing
 

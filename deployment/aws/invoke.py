@@ -63,6 +63,9 @@ def parse_args():
     p.add_argument("--dem-clip", type=int, default=16,
                    help="DEM pixels each tile DEM keeps past its own edge, for blending; -1 keeps the whole padding")
     p.add_argument("--stereo-options", nargs="*", help="override the default asp_mgm options")
+    p.add_argument("--corr-memory-limit", type=int, metavar="MB",
+                   help="cap on the correlator's buffers; default 1500 for tiles up to 1536 px, which keeps high-rise "
+                        "tiles inside a 3008 MB function, and ASP's own default for larger tiles; 0 for ASP's default")
     p.add_argument("--map-ot", default="Float32", choices=["Float32", "Int16"],
                    help="type of the mapprojected images; Int16 rounds to whole DNs, for about a third of the size")
     p.add_argument("--ortho", nargs="+", default=[], choices=["left", "right"],
@@ -75,6 +78,7 @@ def parse_args():
     p.add_argument("--memory", type=int, nargs="*", help="memory sizes (MB) to set on the function for the tile step; repeats the tiles at each")
     p.add_argument("--skip", nargs="*", default=[], choices=["dem", "mapproject", "plan", "tiles", "mosaic"],
                    help="steps to skip (their outputs must already exist under --job)")
+    p.add_argument("--no-mosaic", action="store_true", help="write the catalog of the tile DEMs but no mosaic")
     p.add_argument("--billing", action="store_true", help="fetch billed duration / max memory from CloudWatch Logs")
     p.add_argument("--sync", action="store_true", help="synchronous tile invocations (responses can be lost past ~5 min)")
     p.add_argument("--report", help="write all results as JSON here")
@@ -182,6 +186,16 @@ def main():
               "map_ot": a.map_ot, "dem_clip": None if a.dem_clip < 0 else a.dem_clip}
     if a.stereo_options:
         common["stereo_options"] = a.stereo_options
+    else:
+        limit = a.corr_memory_limit
+        if limit is None:
+            # Ordinary 1536 px tiles need less than this, so it changes only the
+            # few with a very wide search range. 2048 px tiles need more.
+            limit = 1500 if a.tile_size <= 1536 else 0
+        if limit:
+            # The handler's default options plus the limit.
+            common["stereo_options"] = ["--stereo-algorithm", "asp_mgm", "--corr-tile-size", str(a.tile_size + 2 * a.padding),
+                                        "--corr-memory-limit-mb", str(limit)]
     if a.threads:
         common["threads"] = a.threads
 
@@ -261,7 +275,9 @@ def main():
                 print(f"--> restoring memory to {original} MB", flush=True)
                 fn.set_memory(original)
 
-    if "mosaic" not in a.skip:
+    if a.no_mosaic:
+        step("catalog", {"mode": "catalog", "job": a.job})
+    elif "mosaic" not in a.skip:
         step("mosaic", {"mode": "mosaic", "job": a.job})
 
     if a.report:

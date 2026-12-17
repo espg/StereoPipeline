@@ -7,13 +7,18 @@ One function, dispatched on event["mode"]:
               heights (PROJ, network grid), write <job>/dem.tif
   mapproject  mapproject one full strip onto the DEM, write <job>/<which>_map.tif
               as a cloud-optimized GeoTIFF ("strips" strategy)
+  sample      pertile only, once per part: a coarse mapprojection of the part's
+              two images, to <job>/shared/part-<k>/
   plan        write the tile list and the per-image statistics that every tile
               shares, plus <job>/plan.json
   tile        run stereo_tile for one tile (pprc through point2dem), upload the
               tile DEM to <job>/tiles/<index>/ (more with "keep" and "ortho")
-  mosaic      dem_mosaic over the tile DEMs, write <job>/mosaic/run-DEM.tif,
-              then the catalog
-  catalog     list the job's rasters in <job>/catalog.json for gridlook
+  coarse      merge the tile DEMs at 8 m and coarser into one file,
+              <job>/coarse/run-DEM.tif, then the catalog
+  mosaic      dem_mosaic over the tile DEMs at full resolution, write
+              <job>/mosaic/run-DEM.tif, then the catalog
+  catalog     list the job's rasters in <job>/catalog.json for gridlook and
+              <job>/stac.json for everything else
 
 Two strategies for how a tile gets its mapprojected pixels, chosen in the plan.
 pertile is the one for production; strips waits for two whole-strip
@@ -25,8 +30,13 @@ mapprojections before the fan-out and is kept for testing and comparison:
               statistics come from stereo_pprc --stop-after-stats on the full
               mapprojected images, exactly as stereo_dist does
   pertile     each tile mapprojects only its own padded window, on a grid the
-              plan fixed from mapproject_single --query-projection; the
-              statistics come from a coarse mapprojection of the overlap
+              plan fixed; the statistics come from a coarse mapprojection of
+              the overlap (the sample mode)
+
+A scene may come in several parts, as DigitalGlobe cuts a strip: left_images,
+right_images, left_cameras and right_cameras are then lists, part by part, and
+the pertile strategy lays one tile grid over all of them. The parts overlap by
+more than a padded tile, so each tile reads a single part.
 
 A job is a prefix, s3://bucket/jobs/<name>/ or a local directory (for tests
 in the Lambda base image without AWS). All inputs may be s3:// URLs, http(s)
@@ -36,16 +46,19 @@ Everything the C++ tools write lands in /tmp.
 Only the standard library and boto3 (provided by the Lambda runtime) are
 used; the ASP tools come from the two layers under /opt.
 """
+import functools
 import glob
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+import operator
 import os
 import re
 import resource
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -189,10 +202,9 @@ def put_json(obj, url):
 
 
 def get_json(url):
-    tmp = os.path.join(TMP, "get.json")
-    fetch(url, tmp)
-    with open(tmp) as f:
-        return json.load(f)
+    with tempfile.TemporaryDirectory(dir=TMP) as d:  # called from several threads
+        with open(fetch(url, os.path.join(d, "get.json"))) as f:
+            return json.load(f)
 
 
 # --------------------------------------------------------------------------
@@ -279,16 +291,37 @@ def describe(path):
         raise RuntimeError(f"{path} has no EPSG code in its georeference; set t_srs to EPSG:<code>")
     band = info["bands"][0]
     return {"size": info["size"], "epsg": int(epsg), "dtype": band["type"],
-            "nodata": band.get("noDataValue"), "overviews": [o["size"] for o in band.get("overviews", [])]}
+            "nodata": band.get("noDataValue"), "overviews": [o["size"] for o in band.get("overviews", [])],
+            "transform": info["stac"]["proj:transform"], "footprint": info.get("wgs84Extent")}
 
 
 def cog(src, dst, extra=(), logfile=None):
     """Rewrite a raster as a cloud-optimized GeoTIFF with overviews, which
     gridlook uses as zoom levels. Returns the seconds it took."""
     dt, _ = run([tool("gdal_translate"), "-q", "-of", "COG", "-co", "COMPRESS=DEFLATE", "-co", "PREDICTOR=YES",
-                 "-co", "BLOCKSIZE=256", "-co", "OVERVIEWS=AUTO", "-co", "BIGTIFF=IF_SAFER"] +
-                list(extra) + [src, dst], logfile=logfile)
+                 "-co", "BLOCKSIZE=256", "-co", "BIGTIFF=IF_SAFER"] + list(extra) + [src, dst], logfile=logfile)
     return dt
+
+
+# The tile DEMs carry levels up to 4 times their pixel size. Coarser ones are in
+# the job's single coarse file: at 8 m a screen would need over a hundred tiles.
+COARSE_FACTOR = 8
+TILE_OVERVIEWS = ["-co", "OVERVIEWS=IGNORE_EXISTING", "-co", "OVERVIEW_COUNT=2", "-co", "OVERVIEW_RESAMPLING=AVERAGE"]
+
+
+def dem_spacing(point2dem_options):
+    """The --tr of the point2dem options, or None."""
+    o = point2dem_options.split()
+    return float(o[o.index("--tr") + 1]) if "--tr" in o else None
+
+
+def image_parts(event):
+    """The scene's parts, each with its left and right image and camera."""
+    keys = ("left_image", "right_image", "left_camera", "right_camera")
+    lists = [event.get(k + "s") or [event[k]] for k in keys]
+    if len({len(v) for v in lists}) != 1:
+        raise RuntimeError("left_images, right_images, left_cameras and right_cameras must be equally long")
+    return [dict(zip(keys, values)) for values in zip(*lists)]
 
 
 def with_cog(options):
@@ -331,19 +364,36 @@ def disk_free_mb(path):
 # --------------------------------------------------------------------------
 # shared pieces
 # --------------------------------------------------------------------------
+def dg_corners(camera_xml):
+    """Lon/lat of a DigitalGlobe image's corners (UL, UR, LR, LL) from its XML."""
+    root = ET.parse(camera_xml).getroot()
+    corners = []
+    for corner in ("UL", "UR", "LR", "LL"):
+        lon = root.find(f".//{corner}LON")
+        lat = root.find(f".//{corner}LAT")
+        if lon is None or lat is None:
+            raise RuntimeError(f"{camera_xml}: no {corner}LON/{corner}LAT corner tags")
+        corners.append([float(lon.text), float(lat.text)])
+    return corners
+
+
+def bounds(points):
+    """Bounding box of x, y points."""
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    return [min(xs), min(ys), max(xs), max(ys)]
+
+
 def dg_footprint(camera_xmls):
     """Lon/lat bounding box of DigitalGlobe strips from the corner tags of their XML."""
-    lons, lats = [], []
-    for path in camera_xmls:
-        root = ET.parse(path).getroot()
-        for corner in ("UL", "UR", "LR", "LL"):
-            lon = root.find(f".//{corner}LON")
-            lat = root.find(f".//{corner}LAT")
-            if lon is None or lat is None:
-                raise RuntimeError(f"{path}: no {corner}LON/{corner}LAT corner tags")
-            lons.append(float(lon.text))
-            lats.append(float(lat.text))
-    return [min(lons), min(lats), max(lons), max(lats)]
+    return bounds([c for path in camera_xmls for c in dg_corners(path)])
+
+
+def dg_datetime(camera_xml):
+    """The time of the image's first line, or None if the camera file has none."""
+    try:
+        return ET.parse(camera_xml).getroot().findtext(".//FIRSTLINETIME")
+    except ET.ParseError:
+        return None
 
 
 CAMERA_DIR = os.path.join(TMP, "cameras")
@@ -359,10 +409,6 @@ def camera_local(url):
     if not os.path.exists(dst):
         fetch(url, dst)
     return dst
-
-
-def cameras_local(event, work=None):
-    return [camera_local(event["left_camera"]), camera_local(event["right_camera"])]
 
 
 def mapproject_cmd(threads, t_srs, tr, dem, image, camera, out, projwin=None, extra=(), ot="Float32"):
@@ -400,7 +446,7 @@ def mode_dem(event, context):
     if event.get("footprint"):
         bbox = [float(v) for v in event["footprint"]]
     else:
-        bbox = dg_footprint(cameras_local(event, work))
+        bbox = dg_footprint([camera_local(q[c]) for q in image_parts(event) for c in ("left_camera", "right_camera")])
     margin = float(event.get("margin_deg", 0.01))
     bbox = [bbox[0] - margin, bbox[1] - margin, bbox[2] + margin, bbox[3] + margin]
     bucket = event.get("dem_bucket", "copernicus-dem-30m")
@@ -515,6 +561,195 @@ def fetch_whole_images(event, images, boxes, height, work):
     return True
 
 
+def mode_sample(event, context):
+    """Coarse mapprojection of one part's two images, over their overlap: the
+    plan takes the image statistics and each tile's coverage from it. ASP puts
+    the pixel centres at multiples of stats_tr, so the parts share one grid."""
+    job = event["job"]
+    k = int(event.get("part", 0))
+    part = image_parts(event)[k]
+    work = fresh_workdir(f"sample-{k}")
+    logfile = os.path.join(work, "sample.log")
+    threads = n_threads(event, context)
+    t0 = time.time()
+    clock = CpuClock()
+    dem = event.get("dem") or join(job, "dem.tif")
+    t_srs = event.get("t_srs", "EPSG:32616")
+    tr = float(event.get("tr", 0.5))
+    stats_tr = float(event.get("stats_tr", tr * 16))
+    prefix = join(job, "shared", f"part-{k}")
+    sides = ("left", "right")
+    images = [part[f"{w}_image"] for w in sides]
+    cams = [camera_local(part[f"{w}_camera"]) for w in sides]
+    timings, boxes = {}, []
+    for which, img, cam in zip(sides, images, cams):
+        timings[f"query_{which}"], out = run([tool("mapproject_single"), "--query-projection", "--t_srs", t_srs,
+                                              "--tr", tr, gdal_path(dem), gdal_path(img), cam,
+                                              os.path.join(work, "q.tif")], cwd=work, logfile=logfile)
+        kv = parse_kv(out)
+        boxes.append([float(kv[f"proj_box_{e}"]) for e in ("xmin", "ymin", "xmax", "ymax")])
+    # The padding of the tiles at the edge of a projwin must be covered too.
+    limits = boxes
+    if event.get("projwin"):
+        m = (int(event.get("tile_size", 2048)) + int(event.get("tile_padding", 256))) * tr
+        w = [float(v) for v in event["projwin"]]
+        limits = boxes + [[w[0] - m, w[1] - m, w[2] + m, w[3] + m]]
+    box = [max(b[0] for b in limits), max(b[1] for b in limits), min(b[2] for b in limits), min(b[3] for b in limits)]
+    result = {"mode": "sample", "part": k, "proj_boxes": boxes, "threads": threads, "timings_s": timings}
+    if box[0] >= box[2] or box[1] >= box[3]:
+        result["empty"] = True  # the projwin does not touch this part
+        put_json(result, join(prefix, "sample.json"))
+        return {**result, "wall_s": round(time.time() - t0, 2)}
+    # The coarse mapprojection reads every row of the images and, over /vsis3,
+    # spends most of its time waiting for them. Download them instead, one
+    # after the other because they share the function's bandwidth, and
+    # mapproject the first while the second arrives.
+    pool, fetches = ThreadPoolExecutor(max_workers=1), [None, None]
+    local = images
+    if fetch_whole_images(event, images, boxes, box[3] - box[1], work):
+        s3()  # create the shared boto3 client before the thread needs it
+        local = [os.path.join(work, f"{w}_image.tif") for w in sides]
+        fetches = [pool.submit(timed_fetch, u, f) for u, f in zip(images, local)]
+    # ASP's default 1 GB image cache only adds memory here.
+    extra = list(event.get("mapproject_options", []))
+    if "--cache-size-mb" not in extra:
+        extra += ["--cache-size-mb", "256"]
+    try:
+        for which, url, img, cam, fut in zip(sides, images, local, cams, fetches):
+            if fut:
+                timings[f"fetch_{which}"] = fut.result()
+            raw, out = os.path.join(work, f"{which}_raw.tif"), os.path.join(work, f"{which}_map.tif")
+            timings[f"coarse_map_{which}"], _ = run(mapproject_cmd(threads, t_srs, stats_tr, dem, img, cam, raw, box, extra),
+                                                    cwd=work, logfile=logfile)
+            # ASP opens the image named in the metadata again; the download is gone by then.
+            run([tool("gdal_translate"), "-q", "-co", "COMPRESS=DEFLATE", "-mo", f"INPUT_IMAGE_FILE={gdal_path(url)}", raw, out],
+                logfile=logfile)
+            describe(out)  # no EPSG code: stop here, not after the tiles have run
+            put(out, join(prefix, f"{which}_map.tif"))
+    finally:
+        pool.shutdown(cancel_futures=True)
+    for f in glob.glob(os.path.join(work, "*_image.tif")):
+        os.remove(f)  # some 4 GB that a reused sandbox would otherwise keep
+    put_json(result, join(prefix, "sample.json"))
+    put(logfile, join(job, "logs", f"sample-{k}.log"))
+    return {**result, "wall_s": round(time.time() - t0, 2), "max_rss_mb": round(max_rss_mb()), **clock.report()}
+
+
+class Mask:
+    """Where a raster has data: one integer per row, a byte of ones per valid pixel."""
+
+    def __init__(self, path, logfile):
+        raw = path + ".mask"
+        run([tool("gdal_translate"), "-q", "-b", "mask", "-ot", "Byte", "-of", "ENVI", path, raw], logfile=logfile,
+            env={"GDAL_DISABLE_READDIR_ON_OPEN": "FALSE"})  # or GDAL does not find the .hdr it has just written
+        info = gdalinfo(path)
+        (self.w, self.h), g = info["size"], info["geoTransform"]
+        self.x0, self.y1, self.res = g[0], g[3], g[1]
+        with open(raw, "rb") as f:
+            self.rows = [f.read(self.w) for _ in range(self.h)]
+
+    def window(self, box):
+        """The rows of a projected box as integers, zero outside the raster."""
+        c0, c1 = round((box[0] - self.x0) / self.res), round((box[2] - self.x0) / self.res)
+        r0, r1 = round((self.y1 - box[3]) / self.res), round((self.y1 - box[1]) / self.res)
+        pad0, pad1 = bytes(max(0, min(-c0, c1 - c0))), max(0, c1 - max(self.w, c0))
+        return [int.from_bytes(pad0 + self.rows[r][max(0, c0):max(0, c1)] + bytes(pad1), "big")
+                if 0 <= r < self.h else 0 for r in range(r0, r1)]
+
+
+def valid_pixels(rows):
+    return sum(v.bit_count() for v in rows) // 8
+
+
+def plan_pertile(event, parts, plan, work, dist, threads, logfile, timings):
+    """One tile grid over the whole scene, the part each tile reads, and the
+    image statistics all tiles share, from the parts' coarse mapprojections."""
+    job, t_srs, tr, T, P = plan["job"], plan["t_srs"], plan["tr"], plan["tile_size"], plan["tile_padding"]
+    t0 = time.time()
+    samples = {}
+    for k in range(len(parts)):
+        prefix = join(job, "shared", f"part-{k}")
+        if not exists(join(prefix, "sample.json")):
+            raise RuntimeError(f"no coarse mapprojection of part {k}; run mode=sample for every part first")
+        info = get_json(join(prefix, "sample.json"))
+        if not info.get("empty"):
+            samples[k] = [fetch(join(prefix, f"{w}_map.tif"), os.path.join(work, f"part-{k}", f"{w}_map.tif"))
+                          for w in ("left", "right")]
+    if not samples:
+        raise RuntimeError(f"the images do not overlap inside projwin {event.get('projwin')}")
+    both = {}  # per part, where both images have data
+    for k, (left, right) in samples.items():
+        a, b = Mask(left, logfile), Mask(right, logfile)
+        if (a.w, a.h, a.x0, a.y1) != (b.w, b.h, b.x0, b.y1):
+            raise RuntimeError(f"part {k}: the left and right coarse maps are on different grids")
+        a.rows = [bytes(x & y for x, y in zip(p, q)) for p, q in zip(a.rows, b.rows)]
+        both[k] = a
+    # The tiles of every job lie on one lattice, whatever part or window it
+    # covers, with their edges on the pixel edges of the DEM (point2dem puts the
+    # pixel centres at multiples of its spacing). Then all DEM tiles have the
+    # same size and their overviews line up.
+    size, off = T * tr, (dem_spacing(plan["point2dem_options"]) or 0) / 2
+    edge = [min(m.x0 for m in both.values()), min(m.y1 - m.h * m.res for m in both.values()),
+            max(m.x0 + m.w * m.res for m in both.values()), max(m.y1 for m in both.values())]
+    if event.get("projwin"):
+        w = [float(v) for v in event["projwin"]]
+        edge = [max(edge[0], w[0]), max(edge[1], w[1]), min(edge[2], w[2]), min(edge[3], w[3])]
+    i0, j0 = math.floor((edge[0] - off) / size), math.floor((edge[1] - off) / size)
+    i1, j1 = math.ceil((edge[2] - off) / size), math.ceil((edge[3] - off) / size)
+    x0, y1 = i0 * size + off, j1 * size + off
+    grid = {"x0": x0, "y1": y1, "width": (i1 - i0) * T, "height": (j1 - j0) * T,
+            "projwin": [x0, j0 * size + off, i1 * size + off, y1]}
+    tiles, n_empty, n_split = [], 0, 0
+    for iy in range(j1 - j0):
+        for ix in range(i1 - i0):
+            x, y = ix * T, iy * T
+            core = [x0 + x * tr, y1 - (y + T) * tr, x0 + (x + T) * tr, y1 - y * tr]
+            padded = [core[0] - P * tr, core[1] - P * tr, core[2] + P * tr, core[3] + P * tr]
+            if not any(valid_pixels(m.window(core)) for m in both.values()):
+                n_empty += 1
+                continue
+            rows = {k: m.window(padded) for k, m in both.items()}
+            count = {k: valid_pixels(v) for k, v in rows.items()}
+            best = max(count, key=lambda k: (count[k], -k))
+            # Data that only another part has: the tile would need two parts.
+            union = valid_pixels([functools.reduce(operator.or_, v) for v in zip(*rows.values())])
+            n_split += union - count[best] > 0.01 * union
+            tiles.append({"index": len(tiles), "x": x, "y": y, "w": T, "h": T, "padding": P, "part": best,
+                          "projwin": padded})
+    with open(os.path.join(dist, "run-distTileList.txt"), "w") as f:
+        for t in tiles:
+            f.write(f"{t['x']} {t['y']} {t['w']} {t['h']} {P}\n")
+    timings["tiles"] = round(time.time() - t0, 2)
+    # Statistics over the whole scene (stereo_dist samples about a million
+    # pixels of the full-resolution images; this samples them at stats_tr).
+    # Output names must be left_map/right_map: stereo_pprc names the statistics
+    # after the image.
+    for n, which in enumerate(("left", "right")):
+        maps = [samples[k][n] for k in samples]
+        tags = gdalinfo(maps[0])["metadata"][""]
+        vrt = os.path.join(work, f"{which}.vrt")
+        run([tool("gdalbuildvrt"), "-q", vrt] + maps, logfile=logfile)
+        run([tool("gdal_translate"), "-q"] + [a for k, v in tags.items() for a in ("-mo", f"{k}={v}")] +
+            [vrt, os.path.join(work, f"{which}_map.tif")], logfile=logfile)
+    first = parts[min(samples)]
+    timings["stats"], _ = run([tool("stereo_pprc"), "--stop-after-stats", "--threads", threads, "left_map.tif",
+                               "right_map.tif", camera_local(first["left_camera"]), camera_local(first["right_camera"]),
+                               "dist/run", "--dem", gdal_path(plan["dem"])] + plan["stereo_options"],
+                              cwd=work, logfile=logfile)
+    return {"grid": grid, "tiles": tiles, "n_empty": n_empty, "n_split": n_split}
+
+
+def describe_sources(parts):
+    """The input images where they already are, for the STAC file."""
+    sources = []
+    for k, part in enumerate(parts):
+        for which in ("left", "right"):
+            xml = camera_local(part[f"{which}_camera"])
+            sources.append({"id": f"source-{which}-{k}", "image": part[f"{which}_image"], "camera": part[f"{which}_camera"],
+                            "corners": dg_corners(xml), "datetime": dg_datetime(xml)})
+    return sources
+
+
 def mode_plan(event, context):
     job = event["job"]
     strategy = event.get("strategy", "pertile")
@@ -524,20 +759,21 @@ def mode_plan(event, context):
     threads = n_threads(event, context)
     t0 = time.time()
     clock = CpuClock()
-    lcam, rcam = cameras_local(event, work)
+    parts = image_parts(event)
+    if strategy == "strips" and len(parts) > 1:
+        raise RuntimeError("a scene in several parts needs the pertile strategy")
+    lcam, rcam = camera_local(parts[0]["left_camera"]), camera_local(parts[0]["right_camera"])
     dem = event.get("dem") or join(job, "dem.tif")
     t_srs = event.get("t_srs", "EPSG:32616")
     tr = float(event.get("tr", 0.5))
     T = int(event.get("tile_size", 2048))    # stereo_dist's defaults; padding
     P = int(event.get("tile_padding", 256))  # must cover the residual disparity
     stereo_options = event.get("stereo_options") or default_stereo_options(T, P)
-    projwin = event.get("projwin")
     timings = {}
     plan = {"job": job, "strategy": strategy, "dem": dem, "t_srs": t_srs, "tr": tr,
             "tile_size": T, "tile_padding": P, "stereo_options": stereo_options,
             "point2dem_options": event.get("point2dem_options", "--tr 1.0"),
-            "left_camera": event["left_camera"], "right_camera": event["right_camera"],
-            "left_image": event.get("left_image"), "right_image": event.get("right_image"),
+            "parts": parts, "datetime": dg_datetime(lcam), "sources": describe_sources(parts),
             "mapproject_options": event.get("mapproject_options", []),
             "map_ot": event.get("map_ot", "Float32"),
             "dem_clip": event.get("dem_clip", 16)}  # DEM pixels; None keeps the whole padded tile
@@ -564,78 +800,8 @@ def mode_plan(event, context):
         g = gdalinfo(lmap)["geoTransform"]  # the tile list counts pixels from this corner
         plan.update({"left_map": lmap, "right_map": rmap, "grid": {"x0": g[0], "y1": g[3]}})
     elif strategy == "pertile":
-        # Fix one output grid from the two strips' projected boxes, lay the
-        # tiles over their overlap, and record each tile's padded window in
-        # projected coordinates for its own mapproject_single call.
-        boxes = []
-        for img, cam in ((event["left_image"], lcam), (event["right_image"], rcam)):
-            dt, out = run([tool("mapproject_single"), "--query-projection", "--t_srs", t_srs, "--tr", tr,
-                           gdal_path(dem), gdal_path(img), cam, os.path.join(work, "q.tif")],
-                          cwd=work, logfile=logfile)
-            timings["query_" + os.path.basename(img)] = dt
-            kv = parse_kv(out)
-            boxes.append([float(kv["proj_box_xmin"]), float(kv["proj_box_ymin"]),
-                          float(kv["proj_box_xmax"]), float(kv["proj_box_ymax"])])
-        box = [max(boxes[0][0], boxes[1][0]), max(boxes[0][1], boxes[1][1]),
-               min(boxes[0][2], boxes[1][2]), min(boxes[0][3], boxes[1][3])]
-        if projwin:
-            pw = [float(v) for v in projwin]
-            box = [max(box[0], pw[0]), max(box[1], pw[1]), min(box[2], pw[2]), min(box[3], pw[3])]
-        if box[0] >= box[2] or box[1] >= box[3]:
-            raise RuntimeError(f"strips do not overlap (boxes {boxes}, projwin {projwin})")
-        x0 = math.floor(box[0] / tr) * tr
-        y1 = math.ceil(box[3] / tr) * tr
-        W = int(math.ceil((box[2] - x0) / tr))
-        H = int(math.ceil((y1 - box[1]) / tr))
-        grid = {"x0": x0, "y1": y1, "width": W, "height": H, "projwin": [x0, y1 - H * tr, x0 + W * tr, y1]}
-        tiles = []
-        for iy in range(math.ceil(H / T)):
-            for ix in range(math.ceil(W / T)):
-                x, y = ix * T, iy * T
-                w, h = min(T, W - x), min(T, H - y)
-                tiles.append({"index": len(tiles), "x": x, "y": y, "w": w, "h": h, "padding": P,
-                              # xmin ymin xmax ymax of the padded window, on the grid
-                              "projwin": [x0 + (x - P) * tr, y1 - (y + h + P) * tr,
-                                          x0 + (x + w + P) * tr, y1 - (y - P) * tr]})
-        with open(os.path.join(dist, "run-distTileList.txt"), "w") as f:
-            for t in tiles:
-                f.write(f"{t['x']} {t['y']} {t['w']} {t['h']} {P}\n")
-        # Statistics from a coarse mapprojection of the overlap (stereo_dist
-        # samples about a million pixels of the full-resolution images; this
-        # samples the same scene at stats_tr). Output names must be
-        # left_map/right_map: stereo_pprc names the stats after the image.
-        stats_tr = float(event.get("stats_tr", tr * 16))
-        # The coarse mapprojection reads every row of the images and, over
-        # /vsis3, spends most of its time waiting for them. Download them
-        # instead, one after the other because they share the function's
-        # bandwidth, and mapproject the first while the second arrives.
-        images = [event["left_image"], event["right_image"]]
-        pool, fetches = ThreadPoolExecutor(max_workers=1), [None, None]
-        if fetch_whole_images(event, images, boxes, y1 - box[1], work):
-            s3()  # create the shared boto3 client before the thread needs it
-            local = [os.path.join(work, f"{which}_image.tif") for which in ("left", "right")]
-            fetches = [pool.submit(timed_fetch, u, f) for u, f in zip(images, local)]
-            images = local
-        # ASP's default 1 GB image cache only adds memory here.
-        extra = list(plan["mapproject_options"])
-        if "--cache-size-mb" not in extra:
-            extra += ["--cache-size-mb", "256"]
-        try:
-            for which, img, cam, fut in zip(("left", "right"), images, (lcam, rcam), fetches):
-                if fut:
-                    timings[f"fetch_{which}"] = fut.result()
-                timings[f"coarse_map_{which}"], _ = run(
-                    mapproject_cmd(threads, t_srs, stats_tr, dem, img, cam, os.path.join(work, f"{which}_map.tif"),
-                                   grid["projwin"], extra), cwd=work, logfile=logfile)
-        finally:
-            pool.shutdown(cancel_futures=True)
-        describe(os.path.join(work, "left_map.tif"))  # no EPSG code: stop here, not after the tiles have run
-        timings["stats"], _ = run([tool("stereo_pprc"), "--stop-after-stats", "--threads", threads,
-                                   "left_map.tif", "right_map.tif", lcam, rcam, "dist/run",
-                                   "--dem", gdal_path(dem)] + stereo_options, cwd=work, logfile=logfile)
-        for f in glob.glob(os.path.join(work, "*_image.tif")):
-            os.remove(f)  # some 4 GB that a reused sandbox would otherwise keep
-        plan.update({"grid": grid, "stats_tr": stats_tr, "proj_boxes": boxes})
+        plan.update(plan_pertile(event, parts, plan, work, dist, threads, logfile, timings))
+        tiles = plan.pop("tiles")
     else:
         raise RuntimeError(f"unknown strategy {strategy!r} (strips | pertile)")
 
@@ -649,6 +815,7 @@ def mode_plan(event, context):
     put_json(plan, join(job, "plan.json"))
     put(logfile, join(job, "logs", "plan.log"))
     return {"mode": "plan", "strategy": strategy, "n_tiles": len(tiles), "plan": join(job, "plan.json"),
+            "n_empty": plan.get("n_empty"), "n_split": plan.get("n_split"),
             "threads": threads, "timings_s": timings, "wall_s": round(time.time() - t0, 2),
             "max_rss_mb": round(max_rss_mb()), **clock.report()}
 
@@ -668,7 +835,8 @@ def mode_tile(event, context):
     t0 = time.time()
     clock = CpuClock()
     timings = {}
-    cams = [camera_local(plan["left_camera"]), camera_local(plan["right_camera"])]
+    part = plan["parts"][t.get("part", 0)]
+    cams = [camera_local(part["left_camera"]), camera_local(part["right_camera"])]
     dem = gdal_path(plan["dem"])
     P = t["padding"]
 
@@ -679,7 +847,7 @@ def mode_tile(event, context):
     else:
         # Mapproject just this tile's padded window; inside that small image
         # the tile sits at (P, P), so stereo_tile gets a one-line tile list.
-        for which, img, cam in (("left", plan["left_image"], cams[0]), ("right", plan["right_image"], cams[1])):
+        for which, img, cam in (("left", part["left_image"], cams[0]), ("right", part["right_image"], cams[1])):
             timings[f"mapproject_{which}"], _ = run(
                 mapproject_cmd(threads, plan["t_srs"], plan["tr"], plan["dem"], img, cam,
                                os.path.join(work, f"{which}_map.tif"), t["projwin"], plan.get("mapproject_options", []),
@@ -700,7 +868,7 @@ def mode_tile(event, context):
     cmd = [sys.executable, tool("stereo_tile"), "--tile-index", tile_index,
            "--entry-point", int(event.get("entry_point", 0)), "--stop-point", int(event.get("stop_point", 9)),
            "--threads", threads, "--dem", dem,
-           "--point2dem-options=" + " ".join(with_cog(clip_dem(plan["point2dem_options"].split(), plan, t)))]
+           "--point2dem-options=" + " ".join(clip_dem(plan["point2dem_options"].split(), plan, t))]
     cmd += plan["stereo_options"] + [left, right, cams[0], cams[1], "dist/run"]
     timings["stereo_tile"], out = run(cmd, cwd=work, logfile=logfile)
     shared_stats = out.count("Reading statistics from file") >= 2
@@ -715,6 +883,10 @@ def mode_tile(event, context):
         raise RuntimeError(f"expected one tile directory, found {tile_dirs}")
     tdir = tile_dirs[0]
     keep = ["run-DEM.tif"] + list(event.get("keep", []))
+    dem_tif, raw = os.path.join(tdir, "run-DEM.tif"), os.path.join(tdir, "raw-DEM.tif")
+    os.rename(dem_tif, raw)
+    timings["cog"] = cog(raw, dem_tif, TILE_OVERVIEWS, logfile)
+    info = describe(dem_tif)
     out_prefix = join(job, "tiles", f"{index:04d}")
     uploaded = {}
     for f in sorted(os.listdir(tdir)):
@@ -729,14 +901,17 @@ def mode_tile(event, context):
         for which in event.get("ortho", []):
             name = f"{which}_ortho.tif"
             p = os.path.join(work, name)
+            # Whole DNs by default: a third of the size, and only for viewing.
+            # The images stereo reads keep the type of map_ot.
             timings[f"ortho_{which}"] = cog(os.path.join(work, f"{which}_map.tif"), p,
-                                            ["-srcwin", P, P, t["w"], t["h"]], logfile)
+                                            ["-srcwin", P, P, t["w"], t["h"], "-ot", event.get("ortho_ot", "Int16"),
+                                             "-co", "OVERVIEW_RESAMPLING=AVERAGE"], logfile)
             uploaded[name] = os.path.getsize(p)
             put(p, join(out_prefix, name))
     put(logfile, join(out_prefix, "tile.log"))
     result = {"mode": "tile", "index": index, "strategy": plan["strategy"], "tile": t,
               "tile_dir": os.path.basename(tdir), "output": out_prefix, "uploaded": uploaded,
-              "shared_stats": shared_stats,
+              "shared_stats": shared_stats, "dem": info,
               "threads": threads, "timings_s": timings, "wall_s": round(time.time() - t0, 2),
               "max_rss_mb": round(max_rss_mb()), "tmp_free_mb": round(disk_free_mb(TMP)), **clock.report()}
     return result
@@ -781,20 +956,113 @@ def mode_mosaic(event, context):
 
 
 # --------------------------------------------------------------------------
+# mode: coarse
+# --------------------------------------------------------------------------
+def mode_coarse(event, context):
+    """Merge the tile DEMs at COARSE_FACTOR times their spacing and coarser into
+    one file. It reads the tiles' coarsest overview only, each tile up to its own
+    edge, so neighbours meet without overlap."""
+    job = event["job"]
+    plan = event.get("plan") or get_json(join(job, "plan.json"))
+    work = fresh_workdir("coarse")
+    logfile = os.path.join(work, "coarse.log")
+    t0 = time.time()
+    clock = CpuClock()
+    spacing = dem_spacing(plan["point2dem_options"])
+    if not spacing or plan.get("dem_clip") is None or "grid" not in plan:
+        raise RuntimeError("the coarse file needs clipped tile DEMs with a --tr (dem_clip, point2dem_options)")
+    res = spacing * COARSE_FACTOR / 2                     # of the tiles' coarsest overview
+    border, n = plan["dem_clip"] * spacing / res, plan["tile_size"] * plan["tr"] / res
+    if border != int(border) or n != int(n) or n % 2:
+        raise RuntimeError(f"tiles of {n} px with a border of {border} px at {res} m do not merge at {2 * res} m")
+    border, n, g = int(border), int(n), plan["grid"]
+    have = {int(m[1]): u for u in list_files(join(job, "tiles")) for m in [re.search(r"/tiles/(\d+)/run-DEM\.tif$", u)] if m}
+    if not have:
+        raise RuntimeError(f"no tile DEMs under {join(job, 'tiles')}")
+    nodata = describe(next(iter(have.values())))["nodata"]
+    W, H = (round(g[k] * plan["tr"] / res) for k in ("width", "height"))
+    sources = []
+    for t in plan["tiles"]:
+        if t["index"] in have:
+            x, y = (round(t[k] * plan["tr"] / res) for k in ("x", "y"))
+            sources.append(f'<ComplexSource><SourceFilename>{gdal_path(have[t["index"]])}</SourceFilename>'
+                           f'<OpenOptions><OOI key="OVERVIEW_LEVEL">1</OOI></OpenOptions><SourceBand>1</SourceBand>'
+                           f'<SourceProperties RasterXSize="{n + 2 * border}" RasterYSize="{n + 2 * border}" '
+                           f'DataType="Float32" BlockXSize="256" BlockYSize="256"/>'
+                           f'<SrcRect xOff="{border}" yOff="{border}" xSize="{n}" ySize="{n}"/>'
+                           f'<DstRect xOff="{x}" yOff="{y}" xSize="{n}" ySize="{n}"/><NODATA>{nodata}</NODATA></ComplexSource>')
+    vrt = os.path.join(work, "tiles.vrt")
+    with open(vrt, "w") as f:
+        f.write(f'<VRTDataset rasterXSize="{W}" rasterYSize="{H}"><SRS>{plan["t_srs"]}</SRS>'
+                f'<GeoTransform>{g["x0"]}, {res}, 0, {g["y1"]}, 0, {-res}</GeoTransform>'
+                f'<VRTRasterBand dataType="Float32" band="1"><NoDataValue>{nodata}</NoDataValue>'
+                + "".join(sources) + "</VRTRasterBand></VRTDataset>")
+    out = os.path.join(work, "run-DEM.tif")
+    timings = {"merge": cog(vrt, out, ["-r", "average", "-tr", 2 * res, 2 * res, "-co", "OVERVIEW_RESAMPLING=AVERAGE",
+                                       "-mo", "AREA_OR_POINT=Point"], logfile)}
+    url = put(out, join(job, "coarse", "run-DEM.tif"))
+    put(logfile, join(job, "logs", "coarse.log"))
+    t1 = time.time()
+    catalog = write_catalog(job)
+    timings["catalog"] = round(time.time() - t1, 2)
+    return {"mode": "coarse", "n_inputs": len(sources), "output": url, "bytes": os.path.getsize(out), **catalog,
+            "timings_s": timings, "wall_s": round(time.time() - t0, 2), "max_rss_mb": round(max_rss_mb()), **clock.report()}
+
+
+# --------------------------------------------------------------------------
 # mode: catalog
 # --------------------------------------------------------------------------
 # Rasters of a job that the catalog lists, in this order: path under the job
 # (regular expression), product tag, title.
-CATALOG = [(r"mosaic/run-(\w+)\.tif", "mosaic", "{} mosaic"),
+CATALOG = [(r"coarse/run-DEM\.tif", "coarse-dem", "Whole scene, coarse DEM"),
+           (r"mosaic/run-(\w+)\.tif", "mosaic", "{} mosaic"),
            (r"dem\.tif", "input-dem", "Input DEM"),
            (r"(left|right)_map\.tif", "strip", "Mapprojected {} strip"),
            (r"tiles/(\d+)/run-DEM\.tif", "tile-dem", "Tile {} DEM"),
            (r"tiles/(\d+)/(left|right)_ortho\.tif", "tile-ortho", "Tile {} {} orthoimage")]
 
 
+def stac_item(item_id, geometry, properties, assets, extensions=()):
+    ring = geometry["coordinates"][0]
+    return {"type": "Feature", "stac_version": "1.1.0", "stac_extensions": list(extensions), "id": item_id,
+            "geometry": geometry, "bbox": bounds(ring), "properties": properties, "links": [], "assets": assets}
+
+
+def stac_raster(job, url, product, title, d, plan):
+    """A raster of the job as a STAC item. The projection fields place it on its
+    grid without opening the file; levels of one pyramid differ in their
+    transform. A tile also points to the input images it was made from, where
+    they already are."""
+    assets = {"data": {"href": url, "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+                       "roles": ["data"], "data_type": d["dtype"].lower(), "nodata": d["nodata"],
+                       # sizes of the overviews, finest first (not a STAC field)
+                       "overviews": d["overviews"]}}
+    m = re.search(r"/tiles/(\d+)/", url)
+    if m and plan.get("parts"):
+        part = plan["parts"][plan["tiles"][int(m[1])].get("part", 0)]
+        for which in ("left", "right"):
+            assets[f"source-{which}"] = {"href": part[f"{which}_image"], "type": "image/tiff", "roles": ["source"]}
+    return stac_item(url[len(job.rstrip("/")) + 1:].rsplit(".", 1)[0].replace("/", "-"), d["footprint"],
+                     {"title": title, "datetime": plan.get("datetime"), "gsd": d["transform"][0], "product": product,
+                      "proj:code": f"EPSG:{d['epsg']}", "proj:shape": [d["size"][1], d["size"][0]],
+                      "proj:transform": d["transform"]},
+                     assets, ["https://stac-extensions.github.io/projection/v2.0.0/schema.json"])
+
+
+def stac_source(src):
+    """An input image as a STAC item. It has no projection fields, because it is
+    not on a map grid: the corners are approximate and terrain displaces it."""
+    c = src["corners"]
+    return stac_item(src["id"], {"type": "Polygon", "coordinates": [c + [c[0]]]},
+                     {"title": f"Input image {src['id'][7:]}", "datetime": src["datetime"], "product": "source-image"},
+                     {"image": {"href": src["image"], "type": "image/tiff", "roles": ["source"]},
+                      "camera": {"href": src["camera"], "type": "application/xml", "roles": ["metadata"]}})
+
+
 def write_catalog(job):
-    """Write <job>/catalog.json, a gridlook catalog (docs/catalogs.md in the
-    gridlook repository) of the rasters that exist under the job."""
+    """List the rasters that exist under the job, twice: <job>/catalog.json for
+    gridlook (docs/catalogs.md in its repository) and <job>/stac.json, a STAC
+    item collection."""
     root = job.rstrip("/") + "/"
     found = []
     for url in sorted(list_files(job)):
@@ -803,18 +1071,32 @@ def write_catalog(job):
             if m:
                 found.append((rank, url, product, title.format(*m.groups())))
     found.sort()
+
+    def info(entry):
+        # The tile invocation already described its DEM; opening hundreds of
+        # files again takes longer than everything else here.
+        m = re.search(r"/tiles/(\d+)/run-DEM\.tif$", entry[1])
+        known = m and exists(join(job, "results", f"tile-{m[1]}.json")) and \
+            get_json(join(job, "results", f"tile-{m[1]}.json")).get("dem")
+        return known or describe(entry[1])
+
+    s3()  # create the shared boto3 client before the threads race for it
     with ThreadPoolExecutor(max_workers=16) as pool:
-        infos = list(pool.map(lambda f: describe(f[1]), found))
-    datasets = []
+        infos = list(pool.map(info, found))
+    plan = get_json(join(job, "plan.json")) if exists(join(job, "plan.json")) else {}
+    datasets, items = [], []
     for (_, url, product, title), d in zip(found, infos):
         levels = ", ".join(f"{w} x {h}" for w, h in d["overviews"]) or "none"
         # gridlook keeps string tags only, and makes a filter of each one
         datasets.append({"title": title, "url": url,
                          "tags": {"product": product, "epsg": str(d["epsg"]), "dtype": d["dtype"]},
                          "description": f"{d['size'][0]} x {d['size'][1]} px, nodata {d['nodata']}, overviews: {levels}"})
+        items.append(stac_raster(job, url, product, title, d, plan))
+    items += [stac_source(src) for src in plan.get("sources", [])]
     url = put_json({"type": "gridlook_catalog", "title": root.rstrip("/").split("/")[-1], "datasets": datasets},
                    join(job, "catalog.json"))
-    return {"catalog": url, "n_datasets": len(datasets)}
+    stac = put_json({"type": "FeatureCollection", "features": items}, join(job, "stac.json"))
+    return {"catalog": url, "stac": stac, "n_datasets": len(datasets)}
 
 
 def mode_catalog(event, context):
@@ -822,8 +1104,8 @@ def mode_catalog(event, context):
     return {"mode": "catalog", **write_catalog(event["job"]), "wall_s": round(time.time() - t0, 2)}
 
 
-MODES = {"dem": mode_dem, "mapproject": mode_mapproject, "plan": mode_plan,
-         "tile": mode_tile, "mosaic": mode_mosaic, "catalog": mode_catalog}
+MODES = {"dem": mode_dem, "mapproject": mode_mapproject, "sample": mode_sample, "plan": mode_plan,
+         "tile": mode_tile, "coarse": mode_coarse, "mosaic": mode_mosaic, "catalog": mode_catalog}
 
 
 def result_url(event):
@@ -831,7 +1113,8 @@ def result_url(event):
     The driver polls it for asynchronous invocations, so a failure is written
     there too (with an "error" field) rather than only raised."""
     mode = event.get("mode")
-    tag = event.get("which") if mode == "mapproject" else event.get("index") if mode == "tile" else None
+    tag = {"mapproject": event.get("which"), "tile": event.get("index"),
+           "sample": f"{int(event.get('part', 0))}"}.get(mode)
     name = f"{mode}-{int(tag):04d}" if mode == "tile" else f"{mode}-{tag}" if tag else mode
     return join(event["job"], "results", name + ".json")
 

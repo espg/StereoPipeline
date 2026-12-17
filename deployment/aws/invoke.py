@@ -2,7 +2,8 @@
 """Drive the ASP stereo Lambda function through a whole job and report timings.
 
 Steps (each one invocation of the function, see lambda_handler.py):
-  dem -> [mapproject left, mapproject right (strips strategy)] -> plan -> tiles -> mosaic
+  dem -> sample, once per part (mapproject left and right with the strips strategy)
+      -> plan -> tiles -> coarse (or mosaic)
 
 Tiles run concurrently (synchronous invocations in a thread pool, so errors come
 straight back). Every step's handler result is kept, and with --billing the
@@ -48,10 +49,10 @@ def parse_args():
     p.add_argument("--region", default=os.environ.get("AWS_REGION", "us-east-1"))
     p.add_argument("--job", required=True, help="job prefix, s3://bucket/jobs/<name>")
     p.add_argument("--strategy", choices=["pertile", "strips"], default="pertile")
-    p.add_argument("--left", default=DEFAULT_LEFT)
-    p.add_argument("--left-cam", default=DEFAULT_LEFT_CAM)
-    p.add_argument("--right", default=DEFAULT_RIGHT)
-    p.add_argument("--right-cam", default=DEFAULT_RIGHT_CAM)
+    p.add_argument("--left", nargs="+", default=[DEFAULT_LEFT], help="left image; several for a scene in parts, in the same order as the others")
+    p.add_argument("--left-cam", nargs="+", default=[DEFAULT_LEFT_CAM])
+    p.add_argument("--right", nargs="+", default=[DEFAULT_RIGHT], help="right image; several for a scene in parts, in the same order as the others")
+    p.add_argument("--right-cam", nargs="+", default=[DEFAULT_RIGHT_CAM])
     p.add_argument("--dem", help="existing ellipsoid-height DEM (s3://...); default: run the dem step")
     p.add_argument("--t-srs", default="EPSG:32616")
     p.add_argument("--tr", type=float, default=0.5)
@@ -76,9 +77,10 @@ def parse_args():
     p.add_argument("--concurrency", type=int, default=16)
     p.add_argument("--threads", type=int, help="threads for the C++ tools (default: from memory)")
     p.add_argument("--memory", type=int, nargs="*", help="memory sizes (MB) to set on the function for the tile step; repeats the tiles at each")
-    p.add_argument("--skip", nargs="*", default=[], choices=["dem", "mapproject", "plan", "tiles", "mosaic"],
+    p.add_argument("--skip", nargs="*", default=[], choices=["dem", "mapproject", "sample", "plan", "tiles", "coarse"],
                    help="steps to skip (their outputs must already exist under --job)")
-    p.add_argument("--no-mosaic", action="store_true", help="write the catalog of the tile DEMs but no mosaic")
+    p.add_argument("--mosaic", action="store_true",
+                   help="merge the tile DEMs at full resolution too, in one invocation that needs a lot of memory")
     p.add_argument("--billing", action="store_true", help="fetch billed duration / max memory from CloudWatch Logs")
     p.add_argument("--sync", action="store_true", help="synchronous tile invocations (responses can be lost past ~5 min)")
     p.add_argument("--report", help="write all results as JSON here")
@@ -180,8 +182,13 @@ def main():
     a = parse_args()
     fn = Fn(a.function, a.region)
     results = {"job": a.job, "strategy": a.strategy, "function": a.function, "steps": []}
-    common = {"job": a.job, "left_image": a.left, "right_image": a.right, "left_camera": a.left_cam,
-              "right_camera": a.right_cam, "t_srs": a.t_srs, "tr": a.tr, "projwin": a.projwin,
+    if len({len(v) for v in (a.left, a.right, a.left_cam, a.right_cam)}) != 1:
+        sys.exit("--left, --right, --left-cam and --right-cam need the same number of files")
+    if len(a.left) == 1:
+        images = {"left_image": a.left[0], "right_image": a.right[0], "left_camera": a.left_cam[0], "right_camera": a.right_cam[0]}
+    else:
+        images = {"left_images": a.left, "right_images": a.right, "left_cameras": a.left_cam, "right_cameras": a.right_cam}
+    common = {"job": a.job, **images, "t_srs": a.t_srs, "tr": a.tr, "projwin": a.projwin,
               "tile_size": a.tile_size, "tile_padding": a.padding, "point2dem_options": a.point2dem_options,
               "map_ot": a.map_ot, "dem_clip": None if a.dem_clip < 0 else a.dem_clip}
     if a.stereo_options:
@@ -224,6 +231,11 @@ def main():
     if a.strategy == "strips" and "mapproject" not in a.skip:
         with cf.ThreadPoolExecutor(2) as ex:
             list(ex.map(lambda w: step(f"mapproject_{w}", {"mode": "mapproject", "which": w, **common}), ["left", "right"]))
+
+    if a.strategy == "pertile" and "sample" not in a.skip:
+        with cf.ThreadPoolExecutor(len(a.left)) as ex:
+            list(ex.map(lambda k: step(f"sample_{k}", {"mode": "sample", "part": k, **common},
+                                       f"{a.job.rstrip('/')}/results/sample-{k}.json"), range(len(a.left))))
 
     if "plan" not in a.skip:
         plan = step("plan", {"mode": "plan", "strategy": a.strategy, **common})
@@ -275,9 +287,12 @@ def main():
                 print(f"--> restoring memory to {original} MB", flush=True)
                 fn.set_memory(original)
 
-    if a.no_mosaic:
-        step("catalog", {"mode": "catalog", "job": a.job})
-    elif "mosaic" not in a.skip:
+    if "coarse" not in a.skip:
+        # The strips strategy lays its tiles from the images' corner, not on the
+        # lattice the coarse file needs.
+        mode = "coarse" if a.strategy == "pertile" else "catalog"
+        step(mode, {"mode": mode, "job": a.job})
+    if a.mosaic:
         step("mosaic", {"mode": "mosaic", "job": a.job})
 
     if a.report:

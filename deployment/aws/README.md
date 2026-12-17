@@ -34,15 +34,16 @@ The event's `mode` selects the step; a job is a prefix, `s3://bucket/jobs/<name>
     from `stereo_parse --stereo-dist-tile-params` and the statistics from
     `stereo_pprc --stop-after-stats` on the full mapprojected images, exactly
     as `stereo_dist` does.
-  - `pertile`, the default: the plan fixes one output grid from
-    `mapproject_single --query-projection` on both strips and lays the tiles
-    over the overlap; each tile mapprojects only its own padded window (about
-    1.3 s per strip). The statistics come from a coarse mapprojection of the
-    overlap (`stats_tr`, default 16 times `tr`).
-    When the job covers at least half of the images, the plan downloads them to
-    `/tmp` one after the other and mapprojects the first while the second
-    arrives; otherwise, or when they do not fit, it reads them over `/vsis3/`.
-    `fetch_images` true or false in the event decides it outright.
+  - `pertile`, the default: the plan lays the tiles over the images' overlap,
+    from the coarse mapprojections of the `sample` mode, and takes the
+    statistics from them; each tile then mapprojects only its own padded window.
+    Tiles without image data are left out.
+- `sample` (`pertile` only, before `plan`): one part of the scene, both images
+  mapprojected onto the DEM at `stats_tr` (default 16 times `tr`), to
+  `<job>/shared/part-<k>/`. When the job covers at least half of the images they
+  are downloaded to `/tmp` one after the other, and the first is mapprojected
+  while the second arrives; otherwise, or when they do not fit, they are read
+  over `/vsis3/`. `fetch_images` true or false in the event decides it outright.
 - `tile`: `stereo_tile` for one tile, pprc through point2dem. Uploads the tile
   DEM and the logs to `<job>/tiles/<index>/`, and a result JSON to
   `<job>/results/`. The DEM covers the tile plus `dem_clip` DEM pixels per side
@@ -52,12 +53,38 @@ The event's `mode` selects the step; a job is a prefix, `s3://bucket/jobs/<name>
   - `keep` (driver: `--keep run-PC.tif run-F.tif`) adds tile products, such as
     the point cloud and the disparity, some 70 MB per 2048 px tile.
   - `ortho` (driver: `--ortho left right`, `pertile` only) adds the tile's
-    mapprojected images, without padding, as `<left|right>_ortho.tif`.
-- `mosaic`: `dem_mosaic` over the tile DEMs to `<job>/mosaic/run-DEM.tif`, then
-  the catalog.
+    mapprojected images, without padding, as `<left|right>_ortho.tif`, stored
+    as whole DNs (`ortho_ot`, default Int16) whatever type stereo reads.
+- `coarse`: the tile DEMs at 8 times their spacing and coarser, merged into one
+  file, `<job>/coarse/run-DEM.tif`, then the catalog. The tile DEMs themselves
+  carry only the levels below that.
+- `mosaic` (driver: `--mosaic`): `dem_mosaic` over the tile DEMs at full
+  resolution to `<job>/mosaic/run-DEM.tif`, then the catalog. One invocation; a
+  DEM of 219 Mpx took 3.0 GB.
 - `catalog`: `<job>/catalog.json`, the job's rasters in gridlook's catalog
-  format. `mosaic` writes it; with `--no-mosaic` the driver runs this mode
-  instead, and the job's product is its tile DEMs.
+  format, and `<job>/stac.json`, the same as a STAC item collection with each
+  raster's grid (projection extension), so that a reader can place the tiles
+  without opening them. The STAC file also lists the input images where they
+  already are, and each tile names the two it was made from; they are not on a
+  map grid, so a viewer cannot show them in place. `coarse` and `mosaic` write
+  both files.
+
+### Scenes in several parts
+
+DigitalGlobe cuts a long strip into parts (P001, P002, ...) that overlap by a few
+kilometres. Pass them all to one job, in the same order for each option:
+
+```bash
+python3 deployment/aws/invoke.py --job s3://my-asp-results/jobs/scene \
+    --left l1.TIF l2.TIF l3.TIF --left-cam l1.XML l2.XML l3.XML \
+    --right r1.TIF r2.TIF r3.TIF --right-cam r1.XML r2.XML r3.XML ...
+```
+
+One tile grid then covers the scene, so the overlap is processed once, and each
+tile reads the part that covers its padded window best. The plan reports as
+`n_split` how many tiles had data that only another part could supply; it should
+be 0. The tiles of every job lie on one lattice, multiples of the tile size in
+`t_srs`, so the DEM tiles of different jobs line up too.
 
 For tiles up to 1536 px the driver caps the correlator's buffers at 1500 MB
 (`--corr-memory-limit`, 0 for ASP's own default). ASP then narrows the search of

@@ -21,7 +21,7 @@ TREE=$OUT/asp
 rm -rf "$TREE" "$OUT"/layer*.zip "$OUT"/renames.txt; mkdir -p "$TREE/bin" "$TREE/lib" "$TREE/libexec" "$TREE/share" "$TREE/plugins"
 
 BINS="stereo_parse stereo_pprc stereo_corr stereo_rfne stereo_fltr stereo_tri point2dem mapproject_single dem_mosaic"
-GDAL_TOOLS="gdalinfo gdalbuildvrt gdal_translate"  # used by the mapproject python driver
+GDAL_TOOLS="gdalinfo gdalbuildvrt gdal_translate gdalwarp"  # mapproject driver; gdalwarp for the Lambda dem step
 for b in $BINS; do cp "$PREFIX/bin/$b" "$TREE/bin/"; done
 cp "$PREFIX/bin/stereo_tile" "$PREFIX/bin/stereo_dist" "$PREFIX/bin/mapproject" "$TREE/bin/"
 for b in $GDAL_TOOLS; do cp "$DEPS/bin/$b" "$TREE/bin/"; done

@@ -58,6 +58,12 @@ OUTPUT_BUCKET=my-asp-results ARTIFACT_BUCKET=my-asp-artifacts \
 LAYER_DIR=~/ignore/asp-slim/layers deployment/aws/stand_up.sh
 ```
 
+In an account whose IAM grants allow creating roles only with a permissions
+boundary attached, also set `PERMISSIONS_BOUNDARY_ARN` to that policy's ARN
+(for example `arn:aws:iam::<account>:policy/asp-lambda-boundary`); the role's
+effective permissions become the intersection of its inline policy and the
+boundary. Leave it unset elsewhere.
+
 `LAYER_DIR` holds `layer1.zip` and `layer2.zip` from `slim/build_slim.sh`.
 Without it, set `DIST_BUCKET` (and `DIST_PREFIX`, `VERSION`) to a distribution
 bucket populated by the release workflow. The script checks the unzipped total

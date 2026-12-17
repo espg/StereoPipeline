@@ -19,6 +19,8 @@
 #   REGION=us-east-1 CREATE_BUCKET=true OUTPUT_BUCKET=... ARTIFACT_BUCKET=... ./stand_up.sh --yes
 #   STACK_NAME=asp-lambda-test EXECUTION_ROLE_NAME=asp-lambda-execution-test \
 #     FUNCTION_NAME=asp-stereo-test OUTPUT_BUCKET=... ARTIFACT_BUCKET=... ./stand_up.sh
+#   PERMISSIONS_BOUNDARY_ARN=arn:aws:iam::<account>:policy/asp-lambda-boundary \
+#     OUTPUT_BUCKET=... ARTIFACT_BUCKET=... ./stand_up.sh   # accounts that require a boundary
 #
 # Requires: aws CLI v2 (configured; honours AWS_PROFILE), zip, python3.
 
@@ -42,6 +44,7 @@ REGION="${REGION:-us-east-1}"
 STACK_NAME="${STACK_NAME:-$DEFAULT_STACK_NAME}"
 FUNCTION_NAME="${FUNCTION_NAME:-asp-stereo}"
 EXECUTION_ROLE_NAME="${EXECUTION_ROLE_NAME:-$DEFAULT_EXECUTION_ROLE_NAME}"
+PERMISSIONS_BOUNDARY_ARN="${PERMISSIONS_BOUNDARY_ARN:-}"   # optional, see template.yaml
 OUTPUT_BUCKET="${OUTPUT_BUCKET:?Set OUTPUT_BUCKET to the bucket where job outputs go}"
 CREATE_BUCKET="${CREATE_BUCKET:-false}"
 ARTIFACT_BUCKET="${ARTIFACT_BUCKET:?Set ARTIFACT_BUCKET to a bucket (in REGION) for the layer and function zips}"
@@ -105,7 +108,7 @@ echo "Resolved deployment:"
 echo "  version:   $VERSION ($SOURCE)"
 echo "  stack:     $STACK_NAME ($REGION)"
 echo "  function:  $FUNCTION_NAME, $MEMORY_MB MB memory, $TMP_MB MB /tmp"
-echo "  role:      $EXECUTION_ROLE_NAME"
+echo "  role:      $EXECUTION_ROLE_NAME${PERMISSIONS_BOUNDARY_ARN:+ (boundary $PERMISSIONS_BOUNDARY_ARN)}"
 echo "  artifacts: s3://$ARTIFACT_BUCKET/$VERSION/"
 echo "  outputs:   s3://$OUTPUT_BUCKET (create: $CREATE_BUCKET)"
 echo "  inputs:    s3://$IMAGERY_BUCKET, s3://$DEM_BUCKET (read)"
@@ -147,6 +150,7 @@ run aws cloudformation deploy \
         ImageryBucket="$IMAGERY_BUCKET" \
         DemBucket="$DEM_BUCKET" \
         ExecutionRoleName="$EXECUTION_ROLE_NAME" \
+        PermissionsBoundaryArn="$PERMISSIONS_BOUNDARY_ARN" \
         MemorySize="$MEMORY_MB" \
         EphemeralStorageMb="$TMP_MB"
 

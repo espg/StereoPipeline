@@ -233,7 +233,20 @@ def main():
                                                                             "ortho": a.ortho, "keep": a.keep,
                                                                             **({"threads": a.threads} if a.threads else {})},
                                       f"{a.job.rstrip('/')}/results/tile-{i:04d}.json"): i for i in tiles}
-                    done = [f.result() for f in cf.as_completed(futs)]
+                    # One bad tile must not lose the rest of the run: note it,
+                    # let the others finish, and mosaic what there is.
+                    done, failed = [], {}
+                    for f in cf.as_completed(futs):
+                        try:
+                            done.append(f.result())
+                        except Exception as e:
+                            failed[futs[f]] = str(e)
+                            print(f"    tile_{futs[f]:04d} FAILED: {str(e)[:500]}", flush=True)
+                if failed:
+                    results.setdefault("failed_tiles", []).append({"memory_mb": mem or fn.memory(), "errors": failed})
+                    print(f"    {label}: {len(failed)} of {len(tiles)} tiles failed: {sorted(failed)}", flush=True)
+                if not done:
+                    raise RuntimeError("every tile failed")
                 walls = [d["wall_s"] for d in done]
                 bill = [d["billing"]["billed_ms"] / 1000 for d in done if d.get("billing")]
                 gbs = sum(bill) * (mem or fn.memory()) / 1024 if bill else None
@@ -253,6 +266,7 @@ def main():
         with open(a.report, "w") as f:
             json.dump(results, f, indent=1, sort_keys=True)
         print(f"report written to {a.report}")
+    return 1 if results.get("failed_tiles") else 0
 
 
 if __name__ == "__main__":

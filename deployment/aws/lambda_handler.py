@@ -126,6 +126,17 @@ def fetch(url, dst):
     return dst
 
 
+def s3_size(url):
+    b, k = split_s3(url)
+    return s3().head_object(Bucket=b, Key=k)["ContentLength"]
+
+
+def timed_fetch(url, dst):
+    t0 = time.time()
+    fetch(url, dst)
+    return round(time.time() - t0, 2)
+
+
 def put(src, url):
     if is_s3(url):
         b, k = split_s3(url)
@@ -488,6 +499,22 @@ def mode_mapproject(event, context):
 # --------------------------------------------------------------------------
 # mode: plan
 # --------------------------------------------------------------------------
+def fetch_whole_images(event, images, boxes, height, work):
+    """Whether the plan should download the images rather than read them over
+    /vsis3: they are on S3, fit in /tmp with room to spare, and the job covers
+    at least half of them (a small test window needs only a few of the rows).
+    event["fetch_images"] true or false decides it outright."""
+    if event.get("fetch_images") is not None:
+        return bool(event["fetch_images"])
+    if not all(is_s3(u) for u in images) or any(height < 0.5 * (b[3] - b[1]) for b in boxes):
+        return False
+    need = sum(s3_size(u) for u in images) / 2**20
+    if need + 1024 > disk_free_mb(work):
+        log(f"images need {need:.0f} MB, too much for /tmp; reading them over /vsis3")
+        return False
+    return True
+
+
 def mode_plan(event, context):
     job = event["job"]
     strategy = event.get("strategy", "pertile")
@@ -578,14 +605,36 @@ def mode_plan(event, context):
         # samples the same scene at stats_tr). Output names must be
         # left_map/right_map: stereo_pprc names the stats after the image.
         stats_tr = float(event.get("stats_tr", tr * 16))
-        for which, img, cam in (("left", event["left_image"], lcam), ("right", event["right_image"], rcam)):
-            timings[f"coarse_map_{which}"], _ = run(
-                mapproject_cmd(threads, t_srs, stats_tr, dem, img, cam, os.path.join(work, f"{which}_map.tif"),
-                               grid["projwin"], plan["mapproject_options"]), cwd=work, logfile=logfile)
+        # The coarse mapprojection reads every row of the images and, over
+        # /vsis3, spends most of its time waiting for them. Download them
+        # instead, one after the other because they share the function's
+        # bandwidth, and mapproject the first while the second arrives.
+        images = [event["left_image"], event["right_image"]]
+        pool, fetches = ThreadPoolExecutor(max_workers=1), [None, None]
+        if fetch_whole_images(event, images, boxes, y1 - box[1], work):
+            s3()  # create the shared boto3 client before the thread needs it
+            local = [os.path.join(work, f"{which}_image.tif") for which in ("left", "right")]
+            fetches = [pool.submit(timed_fetch, u, f) for u, f in zip(images, local)]
+            images = local
+        # ASP's default 1 GB image cache only adds memory here.
+        extra = list(plan["mapproject_options"])
+        if "--cache-size-mb" not in extra:
+            extra += ["--cache-size-mb", "256"]
+        try:
+            for which, img, cam, fut in zip(("left", "right"), images, (lcam, rcam), fetches):
+                if fut:
+                    timings[f"fetch_{which}"] = fut.result()
+                timings[f"coarse_map_{which}"], _ = run(
+                    mapproject_cmd(threads, t_srs, stats_tr, dem, img, cam, os.path.join(work, f"{which}_map.tif"),
+                                   grid["projwin"], extra), cwd=work, logfile=logfile)
+        finally:
+            pool.shutdown(cancel_futures=True)
         describe(os.path.join(work, "left_map.tif"))  # no EPSG code: stop here, not after the tiles have run
         timings["stats"], _ = run([tool("stereo_pprc"), "--stop-after-stats", "--threads", threads,
                                    "left_map.tif", "right_map.tif", lcam, rcam, "dist/run",
                                    "--dem", gdal_path(dem)] + stereo_options, cwd=work, logfile=logfile)
+        for f in glob.glob(os.path.join(work, "*_image.tif")):
+            os.remove(f)  # some 4 GB that a reused sandbox would otherwise keep
         plan.update({"grid": grid, "stats_tr": stats_tr, "proj_boxes": boxes})
     else:
         raise RuntimeError(f"unknown strategy {strategy!r} (strips | pertile)")

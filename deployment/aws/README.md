@@ -89,6 +89,12 @@ against Lambda's 250 MiB limit before touching AWS.
 
 ## Run a job
 
+The driver needs only boto3. A profile created by `aws login` (the browser
+sign-in, stored as a `login_session`) is understood by boto3 1.40 or later
+with the CRT extra installed: `pip install "boto3" "botocore[crt]"`. Older
+boto3 releases report "Unable to locate credentials" for such a profile
+even though the AWS CLI works.
+
 ```bash
 python3 deployment/aws/invoke.py --job s3://my-asp-results/jobs/atl-pertile \
     --strategy pertile --billing --report pertile.json

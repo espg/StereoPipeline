@@ -195,12 +195,14 @@ def tool(name):
     raise RuntimeError(f"tool not found on PATH: {name}")
 
 
-def run(cmd, cwd=None, logfile=None, check=True):
-    """Run a command, append its output to logfile, return (seconds, output)."""
+def run(cmd, cwd=None, logfile=None, check=True, env=None):
+    """Run a command, append its output to logfile, return (seconds, output).
+    env: extra environment variables for this command only."""
     cmd = [str(c) for c in cmd]
     log("+ " + " ".join(cmd))
     t0 = time.time()
-    p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    full_env = {**os.environ, **env} if env else None
+    p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=full_env)
     dt = time.time() - t0
     if logfile:
         with open(logfile, "a") as f:
@@ -373,6 +375,12 @@ def mode_dem(event, context):
     margin = float(event.get("margin_deg", 0.01))
     bbox = [bbox[0] - margin, bbox[1] - margin, bbox[2] + margin, bbox[3] + margin]
     bucket = event.get("dem_bucket", "copernicus-dem-30m")
+    # The Copernicus bucket is public and lives in eu-central-1. Read it
+    # unsigned: a signed request carries the function's credentials, and an
+    # account restricted to a few regions denies it (403) even though the
+    # object is public. dem_signed=true in the event restores signed reads
+    # for a private DEM bucket.
+    gdal_env = None if event.get("dem_signed") else {"AWS_NO_SIGN_REQUEST": "YES"}
     names = [cop30_tile_name(lat, lon)
              for lat in range(math.floor(bbox[1]), math.floor(bbox[3]) + 1)
              for lon in range(math.floor(bbox[0]), math.floor(bbox[2]) + 1)]
@@ -388,7 +396,7 @@ def mode_dem(event, context):
     vrt = os.path.join(work, "dem.vrt")
     out = os.path.join(work, "dem.tif")
     timings = {}
-    timings["buildvrt"], _ = run([tool("gdalbuildvrt"), "-q", vrt] + srcs, logfile=logfile)
+    timings["buildvrt"], _ = run([tool("gdalbuildvrt"), "-q", vrt] + srcs, logfile=logfile, env=gdal_env)
     # Clip on the source pixel grid, so pixels are copied rather than
     # resampled onto a shifted grid: snap the window to the VRT's origin and
     # resolution (Copernicus tiles sit half a pixel off whole-degree lines,
@@ -396,7 +404,7 @@ def mode_dem(event, context):
     # part goes from EGM2008 height (EPSG:3855) to WGS84 ellipsoid height
     # (EPSG:4979), with PROJ fetching the EGM2008 grid over its CDN
     # (PROJ_NETWORK=ON).
-    _, info = run([tool("gdalinfo"), vrt], logfile=logfile)
+    _, info = run([tool("gdalinfo"), vrt], logfile=logfile, env=gdal_env)
     m = re.search(r"Origin = \(([-0-9.e]+),([-0-9.e]+)\)", info)
     r = re.search(r"Pixel Size = \(([-0-9.e]+),([-0-9.e]+)\)", info)
     if not m or not r:
@@ -409,11 +417,11 @@ def mode_dem(event, context):
     timings["warp"], _ = run([tool("gdalwarp"), "-q", "-overwrite",
                               "-te", te[0], te[1], te[2], te[3], "-tr", xres, yres,
                               "-s_srs", "EPSG:4326+3855", "-t_srs", "EPSG:4326+4979",
-                              "-r", "near", "-of", "GTiff", vrt, warped], logfile=logfile)
+                              "-r", "near", "-of", "GTiff", vrt, warped], logfile=logfile, env=gdal_env)
     # gdalbuildvrt drops AREA_OR_POINT; Copernicus tiles are PixelIsPoint and
     # ASP applies a half-pixel shift to Point rasters, so the flag must follow
     # the source or every DEM sample lands half a pixel off.
-    _, info = run([tool("gdalinfo"), srcs[0]], logfile=logfile)
+    _, info = run([tool("gdalinfo"), srcs[0]], logfile=logfile, env=gdal_env)
     aop = re.search(r"AREA_OR_POINT=(\w+)", info)
     timings["finalize"] = cog(warped, out, ["-mo", f"AREA_OR_POINT={aop.group(1) if aop else 'Area'}"], logfile)
     dem_url = join(job, "dem.tif")
